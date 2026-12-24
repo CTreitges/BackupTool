@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
@@ -7,6 +8,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from config import PROGRAMDATA_DIR, Config
+from engine_lock import open_lock_file, try_lock, unlock
 
 LOG_PATH = PROGRAMDATA_DIR / "backuptool.log"
 _LEVEL_MAP = {
@@ -19,39 +21,60 @@ _LEVEL_MAP = {
 
 
 class LogFile(RotatingFileHandler):
-    """Opens the file for each line only, because service and tray app share it.
+    """A log file that service and tray app write together.
 
-    Windows does not let a file be renamed that is open elsewhere. RotatingFileHandler
-    would then lose every further line and push the older logs out.
+    Two processes that append at the same moment overwrite each other's line, and Windows
+    does not let a file be renamed that is open elsewhere. So each line is written under a
+    lock, and the file is open only for that long.
     """
 
-    def emit(self, record: logging.LogRecord) -> None:
-        super().emit(record)
-        if self.stream:
-            self.stream.close()
-            self.stream = None
+    _lock_file: int | None = None
 
-    def _open(self):
-        for _ in range(20):  # the other process may be renaming it at this moment
-            try:
-                return super()._open()
-            except PermissionError:
-                time.sleep(0.005)
-        return super()._open()
+    @contextlib.contextmanager
+    def _alone(self):
+        """Wait for the other process, but not longer than half a second: a line late is better than none."""
+        locked = False
+        try:
+            if self._lock_file is None:
+                self._lock_file = open_lock_file(Path(self.baseFilename + ".lock"))
+            for _ in range(250):
+                if locked := try_lock(self._lock_file):
+                    break
+                time.sleep(0.002)
+        except OSError:
+            pass  # no lock file possible: write without it
+        try:
+            yield
+        finally:
+            if locked:
+                unlock(self._lock_file)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        with self._alone():
+            super().emit(record)
+            if self.stream:
+                self.stream.close()
+                self.stream = None
 
     def doRollover(self) -> None:
         if self.stream:
             self.stream.close()
             self.stream = None
-        probe = self.baseFilename + ".rolling"
-        try:
-            if os.path.getsize(self.baseFilename) < self.maxBytes // 2:
-                return  # the other process has just done it
-            os.rename(self.baseFilename, probe)
-            os.rename(probe, self.baseFilename)
-            super().doRollover()
-        except OSError:
-            pass  # open in another program: go on in this file, the next line tries again
+        base, rolling = self.baseFilename, self.baseFilename + ".rolling"
+        # OSError: another program has the file open. It goes on then and the next line tries again.
+        with contextlib.suppress(OSError):
+            if not os.path.exists(rolling):  # it does when a process was killed halfway
+                os.rename(base, rolling)
+            for number in range(self.backupCount - 1, 0, -1):
+                if os.path.exists(f"{base}.{number}"):
+                    os.replace(f"{base}.{number}", f"{base}.{number + 1}")
+            os.replace(rolling, f"{base}.1")
+
+    def close(self) -> None:
+        if self._lock_file is not None:
+            os.close(self._lock_file)
+            self._lock_file = None
+        super().close()
 
 
 def setup_logger(name: str, config: Config | None = None) -> logging.Logger:

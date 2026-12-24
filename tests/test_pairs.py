@@ -1,4 +1,5 @@
 """Pairs whose backup folders overlap must not clear away each other's files."""
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -117,6 +118,15 @@ def test_the_same_destination_under_two_names(two):
     two.engine._full_scan()
     assert _files(two.dest) == set()
     assert len(two.engine._status["errors"]) == 2
+
+
+def test_a_drive_that_numbers_no_files_makes_no_conflict(two, monkeypatch):
+    two.pairs[1].destination = str(two.root / "second")
+    for name in ("target", "second"):
+        (two.root / name / "Docs").mkdir(parents=True)
+    monkeypatch.setattr("pair_check.os.stat", lambda path: os.stat_result((0o40777, 0, 0, 1, 0, 0, 0, 0, 0, 0)))
+    config = Config(folder_pairs=two.pairs)
+    assert pair_conflicts(config, look=True) == {}
 
 
 def test_events_and_purge_of_refused_pairs_do_nothing(two):

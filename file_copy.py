@@ -1,6 +1,7 @@
 """File steps of the backup: list a folder, compare two files, replace a file without losing the old one."""
 from __future__ import annotations
 
+import contextlib
 import filecmp
 import os
 import shutil
@@ -34,6 +35,8 @@ def delete_file(path: Path) -> None:
     try:
         path.unlink()
     except PermissionError:
+        if path.is_symlink() or path.is_junction():
+            raise  # chmod would change what the link leads to
         path.chmod(stat.S_IWRITE)
         path.unlink()
 
@@ -49,19 +52,20 @@ class Listing(NamedTuple):
 
     files: set[str]
     unreadable: list[str]  # folders that could not be read
-    skipped: list[str]  # junctions that lead nowhere or back up, folders of Windows
+    skipped: list[str]  # junctions that cannot be followed
 
     def may_hold(self, rel: str) -> bool:
         """True if this file may exist although it is not in the list."""
         return any(rel.startswith(folder + os.sep) for folder in (*self.unreadable, *self.skipped))
 
 
-def _walk(root: Path, skip: Path | None) -> Iterator[tuple[str, str]]:
+def _walk(root: Path, skip: Path | None, follow: bool = True) -> Iterator[tuple[str, str]]:
     """("files" | "unreadable" | "skipped", relative path) for everything below root.
 
     Path.rglob is no replacement: it leaves out unreadable folders without a word, and
-    their files would look deleted. Junctions are followed as rglob does. Windows itself
-    puts some into the user folders that nobody may read ("My Music" in the documents).
+    their files would look deleted. Junctions are followed as rglob does, except those that
+    lead back up. Windows itself puts some into the user folders that nobody may read ("My
+    Music" in the documents). follow=False: a junction or link counts as a file.
     """
     todo = [("", False)]
     while todo:
@@ -70,14 +74,15 @@ def _walk(root: Path, skip: Path | None) -> Iterator[tuple[str, str]]:
         if skip is not None and os.path.normcase(folder) == os.path.normcase(skip):
             continue
         try:
-            if is_junction and is_inside(folder.parent, os.path.realpath(folder)):
-                yield "skipped", rel_dir
+            if is_junction and is_inside(os.path.realpath(folder.parent), os.path.realpath(folder)):
                 continue
             with os.scandir(folder) as entries:
                 for entry in entries:
                     rel = os.path.join(rel_dir, entry.name)
                     if rel.lower() in _DRIVE_FOLDERS:
-                        yield "skipped", rel
+                        continue
+                    if not follow and (entry.is_junction() or entry.is_symlink()):
+                        yield "files", rel
                     elif entry.is_dir(follow_symlinks=False):
                         todo.append((rel, entry.is_junction()))
                     elif entry.is_file():
@@ -92,6 +97,21 @@ def list_files(root: Path, skip: Path | None = None) -> Listing:
     for kind, rel in _walk(root, skip):
         found.files.add(rel) if kind == "files" else getattr(found, kind).append(rel)
     return found
+
+
+def own_files(root: Path) -> list[Path]:
+    """All files below root and the junctions themselves, not what they lead to."""
+    return [root / rel for kind, rel in _walk(root, None, follow=False) if kind == "files"]
+
+
+def remove_empty_folders(folder: Path) -> None:
+    """Remove folder if it holds nothing but empty folders."""
+    with contextlib.suppress(OSError):
+        with os.scandir(folder) as entries:
+            inner = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False) and not e.is_junction()]
+        for path in inner:
+            remove_empty_folders(path)
+        os.rmdir(folder)
 
 
 def has_files(root: Path, ignore: Callable[[str], bool]) -> bool:

@@ -120,7 +120,9 @@ def test_a_file_written_to_while_it_is_copied_is_copied_again(backup, monkeypatc
 
     def change_once(src, dst):
         if changes:
+            soon = source.stat().st_mtime_ns + 5_000_000
             source.write_text(changes.pop())
+            os.utime(source, ns=(soon, soon))
             shutil.copystat(src, dst)
 
     _copy_that(monkeypatch, change_once)
@@ -129,17 +131,26 @@ def test_a_file_written_to_while_it_is_copied_is_copied_again(backup, monkeypatc
     assert (backup.dest / "a.txt").read_text() == "two"
 
 
+@pytest.mark.parametrize("by_rename", [False, True])
 @pytest.mark.parametrize("whole_seconds", [False, True])
-def test_two_saves_within_a_second(backup, whole_seconds):
+def test_two_saves_within_a_second(backup, whole_seconds, by_rename):
     """Same size, nearly the same time: the second one was never saved. A NAS may keep whole seconds only."""
     source = backup.write("a.txt", "AAAA", age=60)
     backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    if by_rename:
+        backup.write("a.new", "BBBB")
     start = source.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000
     dest = backup.dest / "a.txt"
     os.utime(dest, ns=(start, start if whole_seconds else start + 100_000_000))
-    source.write_text("BBBB")
+    if by_rename:
+        os.replace(backup.source / "a.new", source)
+    else:
+        source.write_text("BBBB")
     os.utime(source, ns=(start, start + 600_000_000))
-    backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    if by_rename:
+        backup.engine._handle_move(_event(backup, "move", "a.txt", old="a.new"))
+    else:
+        backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
     assert dest.read_text() == "BBBB"
 
 
@@ -165,14 +176,33 @@ def test_scan_and_event_at_once_make_one_version(backup, monkeypatch):
     backup.write("a.txt", "old", age=60)
     backup.scan()
     backup.write("a.txt", "newer")
-    _copy_that(monkeypatch, lambda src, dst: time.sleep(0.2))
-    jobs = [threading.Thread(target=backup.scan),
-            threading.Thread(target=lambda: backup.engine._handle_upsert(_event(backup, "upsert", "a.txt")))]
-    for job in jobs:
-        job.start()
-    for job in jobs:
-        job.join()
+    copying = threading.Event()
+    _copy_that(monkeypatch, lambda src, dst: (copying.set(), time.sleep(0.3)))
+    scan = threading.Thread(target=backup.scan)
+    scan.start()
+    assert copying.wait(10)
+    backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    scan.join()
     assert [p.read_text() for p in (backup.dest / "__RecycleBin__").rglob("*") if p.is_file()] == ["old"]
+
+
+def test_only_one_full_scan_at_a_time(backup, monkeypatch):
+    """New settings start one while the scheduler may be busy with another."""
+    running, most = [], []
+
+    def scan_all(config):
+        running.append(1)
+        most.append(len(running))
+        time.sleep(0.1)
+        running.pop()
+
+    monkeypatch.setattr(backup.engine, "_scan_all", scan_all)
+    scans = [threading.Thread(target=backup.scan) for _ in range(3)]
+    for scan in scans:
+        scan.start()
+    for scan in scans:
+        scan.join()
+    assert most == [1, 1, 1]
 
 
 def test_a_version_named_meta_json_stays_for_its_time(backup):
@@ -202,11 +232,13 @@ def test_photos_of_a_deleted_folder_are_not_purged_at_once(backup):
 def test_a_folder_moved_to_the_bin_by_an_older_version(backup):
     backup.write("keep.txt", "x")
     recycle = backup.dest / "__RecycleBin__"
-    for folder in ("2020-01-01_000000__old", "2999-01-01_000000__young"):
-        (recycle / folder).mkdir(parents=True)
-        (recycle / folder / PHOTO).write_text("photo")
+    young = "2999-01-01_000000__young"
+    stay = {f"{young}/{PHOTO}", f"{young}/2020-01-01_000000__a.jpg", "2020-01-01_000000__album/2999-01-01_000000__b.jpg"}
+    for rel in {f"2020-01-01_000000__old/{PHOTO}", *stay}:
+        (recycle / rel).parent.mkdir(parents=True, exist_ok=True)
+        (recycle / rel).write_text("photo")
     backup.engine._purge()
-    assert [p.parent.name for p in recycle.rglob("*.jpg")] == ["2999-01-01_000000__young"]
+    assert {str(p.relative_to(recycle)).replace("\\", "/") for p in recycle.rglob("*.jpg")} == stay
 
 
 @pytest.mark.parametrize("way", ["scan", "event"])
@@ -245,6 +277,7 @@ def test_a_recycle_bin_on_another_drive(backup, monkeypatch, tmp_path):
     monkeypatch.setattr("recycle_bin.os.rename", rename)
     backup.write("a.txt", "one", age=60)
     backup.scan()
+    (backup.dest / "a.txt").chmod(stat.S_IREAD)
     backup.write("a.txt", "second")
     backup.scan()
     assert backup.errors == []

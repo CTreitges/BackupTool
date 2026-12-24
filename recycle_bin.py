@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import Config
-from file_copy import delete_file, long_path
+from file_copy import delete_file, long_path, own_files, remove_empty_folders
 
 log = logging.getLogger(__name__)
 
@@ -30,8 +30,11 @@ def _time_in(name: str) -> datetime | None:
 
 
 def _binned_at(rel: Path) -> datetime | None:
-    """When a file came into the recycle bin. Older versions moved whole folders, then the folder has the time."""
-    return next((at for name in (rel.name, *rel.parts) if (at := _time_in(name))), None)
+    """When a file came into the recycle bin. Older versions moved whole folders, then the folder has the time.
+
+    The latest time counts: a file or folder may have been called like that before.
+    """
+    return max(filter(None, map(_time_in, rel.parts)), default=None)
 
 
 class RecycleBin:
@@ -72,7 +75,12 @@ class RecycleBin:
         except OSError as exc:
             if getattr(exc, "winerror", 0) != _OTHER_DRIVE:
                 raise
-            shutil.move(source_file, dest)  # config.json may name a recycle bin on another drive
+            shutil.copy2(source_file, dest)  # config.json may name a recycle bin on another drive
+            try:
+                delete_file(source_file)
+            except OSError:
+                delete_file(dest)
+                raise
         log.info("Moved %s -> recycle bin as %s", source_file, dest.relative_to(self._bin_root))
         return dest
 
@@ -82,10 +90,7 @@ class RecycleBin:
         if not self._bin_root.exists():
             return failed
         now = datetime.now(timezone.utc)
-        # Walk all subdirectories
-        for f in self._bin_root.rglob("*"):
-            if not f.is_file():
-                continue
+        for f in own_files(self._bin_root):
             deleted_at = _binned_at(f.relative_to(self._bin_root))
             if deleted_at is None or (now - deleted_at).days < self._config.retention_days:
                 continue
@@ -97,10 +102,7 @@ class RecycleBin:
                 failed.append(f"Not deleted from the recycle bin: {f.relative_to(self._bin_root)} ({exc.strerror})")
 
         # Clean up empty subdirectories
-        for d in sorted(self._bin_root.rglob("*"), reverse=True):
-            if d.is_dir():
-                try:
-                    d.rmdir()  # only succeeds if empty
-                except OSError:
-                    pass
+        for path in self._bin_root.iterdir():
+            if path.is_dir() and not path.is_junction():
+                remove_empty_folders(path)
         return failed

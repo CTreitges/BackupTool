@@ -12,6 +12,7 @@ import file_copy
 import logger as logger_module
 import tray_app
 from config import PROGRAMDATA_DIR, Config, FolderPair
+from engine_lock import open_lock_file, try_lock
 from ipc import read_status
 from logger import setup_logger
 from sync_engine import SyncEngine
@@ -32,7 +33,7 @@ def locked_junction(backup, tmp_path, monkeypatch):
     real = os.scandir
 
     def scandir(path):
-        if str(path).endswith("My Music"):
+        if str(path).endswith("My Music") and "source" in str(path):
             raise PermissionError(13, "no access")
         return real(path)
 
@@ -57,6 +58,7 @@ def test_what_was_saved_behind_such_a_junction_stays(backup, locked_junction):
     saved.write_text("x")
     backup.scan()
     assert saved.exists()
+    assert "My Music" in backup.engine._status["warnings"][0]
 
 
 def test_a_junction_to_a_folder_is_followed(backup, tmp_path):
@@ -74,6 +76,39 @@ def test_a_junction_back_up_ends(backup):
     backup.scan()
     assert backup.errors == []
     assert [str(p.relative_to(backup.dest)) for p in backup.dest.rglob("*.txt")] == [os.path.join("sub", "a.txt")]
+
+
+def test_a_circle_behind_a_junction_ends(backup, tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "a.txt").write_text("one")
+    _junction(outside / "sub" / "back1", outside)
+    _junction(outside / "sub" / "back2", outside)
+    _junction(backup.source / "link", outside)
+    backup.scan()
+    assert [str(p.relative_to(backup.dest)) for p in backup.dest.rglob("*.txt")] == [os.path.join("link", "a.txt")]
+
+
+@pytest.mark.parametrize("place", ["folder", "folder/inner"])
+def test_what_a_junction_in_the_backup_leads_to_is_left_alone(backup, tmp_path, place):
+    """Neither the deleted folder nor the recycle bin may reach through it."""
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "2020-01-01_000000__mine.txt").write_text("not from BackupTool")
+    (foreign / "empty").mkdir()
+    backup.write("keep.txt", "x")
+    backup.scan()
+    link = backup.dest / place
+    link.parent.mkdir(parents=True, exist_ok=True)
+    _junction(link, foreign)
+    backup.engine._handle_delete(SyncEvent("delete", str(backup.source / "folder"), backup.pair))
+    assert not (backup.dest / "folder").exists()
+    for binned in (backup.dest / backup.config.recycle_bin_subdir).rglob("*__*"):
+        if binned.is_junction():
+            os.rename(binned, binned.with_name("2020-01-01_000000__link"))  # as if it had expired
+    backup.engine._purge()
+    assert sorted(p.name for p in foreign.iterdir()) == ["2020-01-01_000000__mine.txt", "empty"]
+    assert backup.errors == []
 
 
 def test_the_own_folder_is_never_backed_up(tmp_path):
@@ -152,7 +187,7 @@ WRITER = """
 import logging, sys
 import logger
 from config import Config
-handler = logger.LogFile(logger.LOG_PATH, maxBytes=20_000, backupCount=3, encoding="utf-8")
+handler = logger.LogFile(logger.LOG_PATH, maxBytes=5_000, backupCount=60, encoding="utf-8")
 logging.getLogger().addHandler(handler)
 logging.getLogger().setLevel(logging.INFO)
 print("ready", flush=True); sys.stdin.readline()
@@ -178,9 +213,43 @@ def test_two_processes_share_the_log_beyond_its_limit(runtime_dir):
     for writer in writers:
         writer.communicate(timeout=60)
     text = "".join(p.read_text(encoding="utf-8") for p in runtime_dir.glob("backuptool.log*"))
-    assert (runtime_dir / "backuptool.log.1").exists(), "never rotated"
-    for name in ("service", "tray"):
-        assert f"{name} line 0399" in text
+    assert (runtime_dir / "backuptool.log.5").exists(), "hardly rotated"
+    assert not (runtime_dir / "backuptool.log.rolling").exists()
+    missing = [f"{name} {i}" for name in ("service", "tray") for i in range(400) if f"{name} line {i:04} " not in text]
+    assert missing == []
+
+
+def test_a_rotation_that_was_cut_off_is_finished(runtime_dir):
+    path = runtime_dir / "cut.log"
+    path.write_text("new\n" + "z" * 300 + "\n")
+    (runtime_dir / "cut.log.rolling").write_text("before the crash")
+    (runtime_dir / "cut.log.1").write_text("older")
+    handler = logger_module.LogFile(path, maxBytes=200, backupCount=3, encoding="utf-8")
+    try:
+        for i in range(2):
+            handler.emit(logging.LogRecord("x", logging.INFO, "", 0, f"line {i}", (), None))
+        assert (runtime_dir / "cut.log.3").read_text() == "older"
+        assert (runtime_dir / "cut.log.2").read_text() == "before the crash"
+        assert (runtime_dir / "cut.log.1").read_text().startswith("new")
+        assert "line 1" in path.read_text()
+    finally:
+        handler.close()
+        for old in runtime_dir.glob("cut.log*"):
+            old.unlink()
+
+
+def test_the_log_is_written_although_the_lock_is_stuck(runtime_dir):
+    handler = logger_module.LogFile(runtime_dir / "stuck.log", encoding="utf-8")
+    other = open_lock_file(runtime_dir / "stuck.log.lock")
+    assert try_lock(other)
+    try:
+        handler.emit(logging.LogRecord("x", logging.INFO, "", 0, "still here", (), None))
+        assert "still here" in (runtime_dir / "stuck.log").read_text()
+    finally:
+        os.close(other)
+        handler.close()
+        for old in runtime_dir.glob("stuck.log*"):
+            old.unlink()
 
 
 def test_a_log_that_is_open_elsewhere_is_written_on(runtime_dir):

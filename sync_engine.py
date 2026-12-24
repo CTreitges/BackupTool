@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 import copy
 import logging
 import os
@@ -13,7 +12,8 @@ from pathlib import Path
 from config import Config, FolderPair, PROGRAMDATA_DIR
 from engine_lock import EngineLock
 from file_copy import (
-    delete_file, has_files, is_current, is_inside, is_temp_copy, list_files, long_path, replace_file,
+    delete_file, has_files, is_current, is_inside, is_temp_copy, list_files, long_path, own_files, remove_empty_folders,
+    replace_file,
 )
 from ipc import write_status
 from pair_check import dest_root, pair_conflicts, pair_notes
@@ -54,6 +54,7 @@ class SyncEngine:
         self._standby = False  # another process is backing up
         self._lock = threading.Lock()
         self._use_config(config)
+        self._scan_lock = threading.Lock()  # one full scan at a time
         self._worker_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
         # Full scan and watcher may reach the same file at the same time.
@@ -199,12 +200,16 @@ class SyncEngine:
         return self._recycle_bin(pair).move_to_bin(dest, str(dest), pair.id, rel_dir="" if rel_dir == "." else rel_dir)
 
     def _move_folder_to_bin(self, folder: Path, pair: FolderPair) -> None:
-        """Move the files of a backup folder one by one: each needs its own time in the recycle bin."""
-        for rel in list_files(folder).files:
-            self._move_to_bin(folder / rel, pair)
-        for path, _, _ in os.walk(folder, topdown=False):
-            with contextlib.suppress(OSError):
-                os.rmdir(path)
+        """Move the files of a backup folder one by one: each needs its own time in the recycle bin.
+
+        A junction is moved as such, what it leads to is not ours.
+        """
+        if folder.is_junction():
+            self._move_to_bin(folder, pair)
+            return
+        for path in own_files(folder):
+            self._move_to_bin(path, pair)
+        remove_empty_folders(folder)
 
     def _sync_file(self, src: Path, dest: Path, pair: FolderPair, just_changed: bool = False) -> None:
         """Bring one backup file up to date. Its old version goes to the recycle bin."""
@@ -279,7 +284,7 @@ class SyncEngine:
                     log.warning("Failed to rename %s, will copy instead", old_dest)
             src = long_path(event.source_path)
             if src.is_file():
-                self._sync_file(src, new_dest, event.pair)
+                self._sync_file(src, new_dest, event.pair, just_changed=True)
 
     def _handle_delete(self, event: SyncEvent) -> None:
         # Only move to recycle bin if source is truly gone
@@ -302,13 +307,14 @@ class SyncEngine:
     # ------------------------------------------------------------------
 
     def _full_scan(self) -> None:
-        with self._lock:
-            config = self._config
-        conflicts = pair_conflicts(config, look=True)
-        with self._lock:
-            if self._config is config:
-                self._conflicts = conflicts
-        self._scan_all(config)
+        with self._scan_lock:
+            with self._lock:
+                config = self._config
+            conflicts = pair_conflicts(config, look=True)
+            with self._lock:
+                if self._config is config:
+                    self._conflicts = conflicts
+            self._scan_all(config)
 
     def _is_outdated(self, config: Config) -> bool:
         """True if a scan with this config should end: the engine stops or has new settings."""
@@ -397,12 +403,18 @@ class SyncEngine:
         dst_rel = {rel for rel in dst_rel if not rel.endswith(".meta.json")}
 
         backed_up = sum(not should_ignore(rel) for rel in dst_rel)
-        if backed_up and not source.unreadable and all(should_ignore(rel) for rel in src_rel):
+        if backed_up and all(should_ignore(rel) for rel in src_rel):
             msg = f"Source is empty, its backup ({backed_up} files) is left alone"
             log.warning("%s: %s", pair.source, msg)
             warnings.append(f"{pair.source}: {msg}")
             self._update_pair_status(pair.id, state="warning", error=msg)
             return [f"{pair.source}: {problem}" for problem in self._shorten(failed)]
+
+        for link in source.skipped:
+            if any(rel.startswith(link + os.sep) for rel in dst_rel):
+                msg = f"{link} leads to a folder that cannot be read, its backup is left alone"
+                log.warning("%s: %s", pair.source, msg)
+                warnings.append(f"{pair.source}: {msg}")
 
         total = len(src_rel) + len(dst_rel - src_rel)
         done = 0

@@ -18,10 +18,13 @@ def _share_target(a: FolderPair, b: FolderPair, look: bool = False) -> bool:
     one, two = dest_root(a), dest_root(b)
     if is_inside(one, two) or is_inside(two, one):
         return True
+    if not look:
+        return False
     try:
-        return look and os.path.samefile(one, two)
+        a, b = os.stat(one), os.stat(two)
     except OSError:
         return False
+    return a.st_ino != 0 and os.path.samestat(a, b)  # 0: this drive gives its files no numbers
 
 
 def _holds_source(target: Path, other: FolderPair) -> bool:

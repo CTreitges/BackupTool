@@ -14,6 +14,29 @@ log = logging.getLogger(__name__)
 LOCK_PATH = PROGRAMDATA_DIR / "engine.lock"
 
 
+def open_lock_file(path: Path) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT)
+    except PermissionError:
+        # Created by the service: a normal user may only read it, that is enough for a lock.
+        return os.open(path, os.O_RDONLY)
+
+
+def try_lock(handle: int) -> bool:
+    os.lseek(handle, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def unlock(handle: int) -> None:
+    os.lseek(handle, 0, os.SEEK_SET)
+    msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
+
+
 class EngineLock:
     """A lock on a file. Windows releases it when the process ends, also after a crash.
 
@@ -46,25 +69,15 @@ class EngineLock:
                 os.close(self._handle)  # gives the lock back
                 self._handle = None
 
-    def _open(self) -> int:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            return os.open(self._path, os.O_RDWR | os.O_CREAT)
-        except PermissionError:
-            # Created by the service: a normal user may only read it, that is enough for a lock.
-            return os.open(self._path, os.O_RDONLY)
-
     def _acquire(self) -> bool:
         try:
-            handle = self._open()
+            handle = open_lock_file(self._path)
         except OSError:
             if not self._unusable:
                 log.exception("Lock file not usable, backing up without it: %s", self._path)
             self._unusable = True
             return True  # two backups at a time are better than none
-        try:
-            msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
-        except OSError:
+        if not try_lock(handle):
             os.close(handle)
             return False
         self._handle = handle

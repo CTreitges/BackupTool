@@ -52,8 +52,8 @@ def test_empty_source_is_yellow_and_the_backup_stays(filled, rest):
     assert status["state"] == "warning" and "2 files" in status["error"]
 
 
-@pytest.mark.parametrize("trouble", ["leftover copy", "locked folder"])
-def test_empty_source_with_trouble_in_the_destination(filled, monkeypatch, trouble):
+@pytest.mark.parametrize("trouble", ["leftover copy", "locked folder", "locked folder in the source"])
+def test_empty_source_with_other_trouble(filled, monkeypatch, trouble):
     """Whatever else goes wrong there, an empty source moves nothing."""
     shutil.rmtree(filled.source)
     filled.source.mkdir()
@@ -65,7 +65,7 @@ def test_empty_source_with_trouble_in_the_destination(filled, monkeypatch, troub
 
         monkeypatch.setattr(sync_engine, "delete_file", refuse)
     else:
-        (filled.dest / "locked").mkdir()
+        ((filled.source if "source" in trouble else filled.dest) / "locked").mkdir()
         real = os.scandir
 
         def scandir(path):
