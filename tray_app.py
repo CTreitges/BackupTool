@@ -74,14 +74,16 @@ def _icon(state: str) -> Image.Image:
     return _ICONS[state]
 
 
-def _icon_state(status: dict, engine_running: bool) -> tuple[str, str]:
-    """Which icon to show, and its tooltip."""
+def _icon_state(status: dict, engine_running: bool, waiting: bool = False) -> tuple[str, str]:
+    """Which icon to show, and its tooltip. waiting: the service or a second app backs up right now."""
     errors = status.get("errors", [])
     warnings = status.get("warnings", [])
     if errors:
         return "error", f"BackupTool – ERROR ({len(errors)} error(s))"
     if warnings:
         return "warning", f"BackupTool – Please check ({len(warnings)} warning(s))"
+    if engine_running and waiting:
+        return "running", "BackupTool – Another BackupTool process is syncing"
     if engine_running:
         return "running", "BackupTool – Running"
     return "stopped", "BackupTool – Stopped"
@@ -115,7 +117,7 @@ class TrayApp:
                 from config import CONFIG_PATH
                 from sync_engine import SyncEngine
                 config = load_config()
-                self._engine = SyncEngine(config)
+                self._engine = SyncEngine(config, exclusive=True)
                 self._engine.start()
                 try:
                     self._last_config_mtime = CONFIG_PATH.stat().st_mtime
@@ -218,6 +220,9 @@ class TrayApp:
                 pass
 
     def _update_icon(self) -> None:
-        state, tooltip = _icon_state(read_status(), self._is_engine_running())
+        with self._engine_lock:
+            running = self._engine is not None
+            waiting = running and self._engine.waiting
+        state, tooltip = _icon_state(read_status(), running, waiting)
         self._icon.icon = _icon(state)
         self._icon.title = tooltip

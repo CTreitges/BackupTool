@@ -10,6 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from config import Config, FolderPair
+from engine_lock import EngineLock
 from file_copy import delete_file, has_files, is_current, is_temp_copy, list_files, long_path, replace_file
 from ipc import write_status
 from pair_check import dest_root, pair_conflicts, pair_notes
@@ -31,13 +32,26 @@ class PairError(Exception):
 
 
 class SyncEngine:
+    """Backs up the folder pairs. Only one engine on the computer works at a time (engine_lock).
+
+    exclusive: keep the lock from start to stop. The tray app does, it runs as the user and
+    reaches all drives. Service and headless mode take the lock for each job, so they step
+    back as soon as the tray app runs and go on when it is closed.
+    """
+
     MAX_NAMED = 20  # files named per pair in the status, the log names all of them
     START_DELAY = 5  # seconds from the start to the first full scan
     POLL_INTERVAL = 30  # seconds between two looks at what is due
+    TAKEOVER_INTERVAL = 1  # seconds between two tries of an exclusive engine to get the lock
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, exclusive: bool = False) -> None:
+        self._exclusive = exclusive
+        self._engine_lock = EngineLock()
+        self._keeps_lock = False
+        self._standby = False  # another process is backing up
         self._lock = threading.Lock()
         self._use_config(config)
+        self._scan_lock = threading.Lock()
         # Full scan and watcher may reach the same file at the same time.
         self._file_lock = threading.Lock()
         self._event_queue: queue.Queue[SyncEvent] = queue.Queue()
@@ -59,7 +73,24 @@ class SyncEngine:
     # Lifecycle
     # ------------------------------------------------------------------
 
+    @property
+    def waiting(self) -> bool:
+        """True while an exclusive engine waits for another process to finish."""
+        return self._exclusive and not self._keeps_lock
+
+    def _enter(self) -> bool:
+        """Take the engine lock for one job. Every True needs a leave()."""
+        got = self._engine_lock.enter()
+        if got == self._standby:
+            log.info("This process backs up now" if got else "Another BackupTool process is backing up, this one waits")
+        self._standby = not got
+        return got
+
     def start(self) -> None:
+        if self._enter():
+            self._keeps_lock = self._exclusive
+            if not self._exclusive:
+                self._engine_lock.leave()
         self._watcher.update_pairs(self._config.folder_pairs)
         self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="sync-worker")
         self._scheduler_thread = threading.Thread(target=self._scheduler, daemon=True, name="sync-scheduler")
@@ -75,6 +106,9 @@ class SyncEngine:
         self._worker_thread.join(timeout=10)
         self._scheduler_thread.join(timeout=10)
         self._set_state("stopped")
+        if self._keeps_lock:
+            self._keeps_lock = False
+            self._engine_lock.leave()
         log.info("SyncEngine stopped")
 
     def _use_config(self, config: Config) -> None:
@@ -87,7 +121,8 @@ class SyncEngine:
         self._use_config(new_config)
         self._watcher.update_pairs(new_config.folder_pairs)
         log.info("Config reloaded – scheduling immediate full scan")
-        threading.Thread(target=self._full_scan, daemon=True, name="reload-scan").start()
+        threading.Thread(
+            target=self._run_job, args=("Full scan", self._full_scan), daemon=True, name="reload-scan").start()
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -109,6 +144,8 @@ class SyncEngine:
         self._flush_status()
 
     def _flush_status(self) -> None:
+        if self._standby:
+            return  # status.json belongs to the process that is backing up
         # Written under the lock: two threads would get in each other's way with the temp file.
         with self._status_lock:
             self._status["errors"] = [msg for messages in self._errors.values() for msg in messages]
@@ -162,6 +199,8 @@ class SyncEngine:
                 break
             if not self._is_active(event.pair):
                 continue
+            if not self._enter():
+                continue  # the other process sees the same change
             try:
                 if event.type == "upsert":
                     self._handle_upsert(event)
@@ -172,6 +211,8 @@ class SyncEngine:
             except Exception as exc:
                 log.exception("Error handling event %s", event)
                 self._add_error("event", f"Event {event.type} failed: {exc}")
+            finally:
+                self._engine_lock.leave()
 
     def _is_active(self, pair: FolderPair) -> bool:
         """False if the pair was changed, removed or switched off since the event, or must not run."""
@@ -222,10 +263,17 @@ class SyncEngine:
     # ------------------------------------------------------------------
 
     def _full_scan(self) -> None:
-        with self._lock:
-            pairs = list(self._config.folder_pairs)
-            recycle_subdir = self._config.recycle_bin_subdir
+        with self._scan_lock:
+            with self._lock:
+                config = self._config
+            self._scan_all(config)
 
+    def _is_outdated(self, config: Config) -> bool:
+        """True if a scan with this config should end: the engine stops or has new settings."""
+        return self._stop_event.is_set() or self._config is not config
+
+    def _scan_all(self, config: Config) -> None:
+        pairs = list(config.folder_pairs)
         log.info("Starting full scan")
         with self._status_lock:
             # The scan looks at every file again, so it also answers for what failed before it.
@@ -239,7 +287,7 @@ class SyncEngine:
             if not pair.enabled:
                 continue
             try:
-                errors += self._scan_pair(pair, recycle_subdir, warnings)
+                errors += self._scan_pair(pair, config, warnings)
             except PairError as exc:
                 log.error("%s: %s", pair.source, exc)
                 self._update_pair_status(pair.id, state="error", error=str(exc))
@@ -249,7 +297,7 @@ class SyncEngine:
                 self._update_pair_status(pair.id, state="error", error=str(exc))
                 errors.append(f"Full scan failed for {pair.source}: {exc}")
 
-        if self._stop_event.is_set():
+        if self._is_outdated(config):
             return
         import datetime
         with self._status_lock:
@@ -266,7 +314,7 @@ class SyncEngine:
             entry.update(kwargs)
         self._flush_status()
 
-    def _scan_pair(self, pair: FolderPair, recycle_subdir: str, warnings: list[str]) -> list[str]:
+    def _scan_pair(self, pair: FolderPair, config: Config, warnings: list[str]) -> list[str]:
         """Bring one pair up to date. Returns a message for every file that could not be handled."""
         if pair.id in self._conflicts:
             raise PairError(self._conflicts[pair.id])
@@ -289,7 +337,7 @@ class SyncEngine:
             dst_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise PairError(f"Destination not reachable: {pair.destination} ({_reason(exc)})") from exc
-        dst_rel, dst_unreadable = list_files(dst_root, skip_dir=recycle_subdir)
+        dst_rel, dst_unreadable = list_files(dst_root, skip_dir=config.recycle_bin_subdir)
         failed += [f"Folder not readable in the destination: {rel}" for rel in dst_unreadable]
 
         for rel in [r for r in dst_rel if is_temp_copy(os.path.basename(r))]:
@@ -318,7 +366,7 @@ class SyncEngine:
 
         # Upsert missing/outdated files
         for rel in sorted(src_rel):
-            if self._stop_event.is_set():
+            if self._is_outdated(config):
                 return failed
             src_file = src_root / rel
             try:
@@ -336,6 +384,8 @@ class SyncEngine:
         # A folder that cannot be read may still hold the file, then nothing is moved.
         orphans = set() if unreadable or note else dst_rel - src_rel
         for rel in sorted(orphans):
+            if self._is_outdated(config):
+                return failed
             src_file = src_root / rel
             dst_file = dst_root / rel
             # Double-check: only move if source really doesn't exist
@@ -387,29 +437,48 @@ class SyncEngine:
         self._stop_event.wait(timeout=self.START_DELAY)
 
         while not self._stop_event.is_set():
+            if self.waiting and not self._take_over():
+                self._stop_event.wait(timeout=self.TAKEOVER_INTERVAL)
+                continue
             now = time.monotonic()
 
             with self._lock:
                 scan_interval = self._config.scan_interval_minutes * 60
 
+            # A job that had to leave the work to another process stays due.
             if last_scan is None or now - last_scan >= scan_interval:
-                self._run_job("Full scan", self._full_scan)
-                last_scan = now
+                if self._run_job("Full scan", self._full_scan):
+                    last_scan = now
 
             if last_purge is None or now - last_purge >= 3600:
-                self._run_job("Recycle bin purge", self._purge)
-                last_purge = now
+                if self._run_job("Recycle bin purge", self._purge):
+                    last_purge = now
 
             self._stop_event.wait(timeout=self.POLL_INTERVAL)
 
-    def _run_job(self, name: str, job: Callable[[], None]) -> None:
-        """Run a scheduled job. Whatever goes wrong is reported and must not end the scheduler."""
+    def _take_over(self) -> bool:
+        """Get the lock for an exclusive engine once the other process has finished its job."""
+        self._keeps_lock = self._enter()
+        if self._keeps_lock:
+            self._set_state("running")
+        return self._keeps_lock
+
+    def _run_job(self, name: str, job: Callable[[], None]) -> bool:
+        """Run a job unless another process is backing up; False = not run.
+
+        Whatever goes wrong is reported and must not end the scheduler.
+        """
+        if not self._enter():
+            return False
         try:
             job()
             self._set_errors("scheduler", [msg for msg in self._errors["scheduler"] if not msg.startswith(name)])
         except Exception as exc:
             log.exception("%s failed", name)
             self._set_errors("scheduler", [f"{name} failed: {exc}"])
+        finally:
+            self._engine_lock.leave()
+        return True
 
     def _purge(self) -> None:
         with self._lock:
