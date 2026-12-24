@@ -72,7 +72,7 @@ def test_a_source_lost_during_the_scan_moves_nothing(filled, monkeypatch):
 
     def list_then_lose(root, **kwargs):
         result = real(root, **kwargs)
-        if kwargs:  # the destination is listed last
+        if "target" in root.parts:  # the destination is listed last
             shutil.rmtree(filled.source)
         return result
 

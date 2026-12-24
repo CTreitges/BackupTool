@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -14,6 +15,32 @@ _LEVEL_MAP = {
     "ERROR": logging.ERROR,
     "CRITICAL": logging.CRITICAL,
 }
+
+
+class LogFile(RotatingFileHandler):
+    """Opens the file for each line only, because service and tray app share it.
+
+    Windows does not let a file be renamed that is open elsewhere. RotatingFileHandler
+    would then lose every further line and push the older logs out.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        super().emit(record)
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+
+    def doRollover(self) -> None:
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+        probe = self.baseFilename + ".rolling"
+        try:
+            os.rename(self.baseFilename, probe)
+            os.rename(probe, self.baseFilename)
+        except OSError:
+            return  # open in another program: go on in this file, the next line tries again
+        super().doRollover()
 
 
 def setup_logger(name: str, config: Config | None = None) -> logging.Logger:
@@ -36,7 +63,8 @@ def setup_logger(name: str, config: Config | None = None) -> logging.Logger:
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-    fh = RotatingFileHandler(LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    # backslashreplace: Windows allows file names that are no valid Unicode
+    fh = LogFile(LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8", errors="backslashreplace")
     fh.setLevel(log_level)
     fh.setFormatter(fmt)
     root.addHandler(fh)

@@ -223,6 +223,8 @@ class TrayApp:
         with self._engine_lock:
             running = self._engine is not None
             waiting = running and self._engine.waiting
-        state, tooltip = _icon_state(read_status(), running, waiting)
+            # What the own engine knows counts, status.json may be out of date or not writable.
+            status = self._engine.snapshot() if running and not waiting else read_status()
+        state, tooltip = _icon_state(status, running, waiting)
         self._icon.icon = _icon(state)
         self._icon.title = tooltip

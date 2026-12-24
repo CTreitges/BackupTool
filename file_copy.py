@@ -6,8 +6,9 @@ import os
 import shutil
 import stat
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import NamedTuple
 
 # A new copy is written under such a name next to its target.
 _TEMP_PREFIX = "~bt-"
@@ -35,35 +36,63 @@ def delete_file(path: Path) -> None:
         path.unlink()
 
 
-def list_files(root: Path, skip_dir: str = "") -> tuple[set[str], list[str]]:
-    """Relative paths of all files below root, and the folders that could not be read.
+def is_inside(path: str | Path, folder: str | Path) -> bool:
+    """True if path is folder itself or lies somewhere below it."""
+    path_parts, folder_parts = (long_path(os.path.normcase(long_path(p))).parts for p in (path, folder))
+    return path_parts[:len(folder_parts)] == folder_parts
 
-    skip_dir names a folder directly below root that is left out. Path.rglob is no
-    replacement: it leaves out unreadable folders without a word, and their files
-    would look deleted.
+
+class Listing(NamedTuple):
+    """Relative paths below a folder."""
+
+    files: set[str]
+    unreadable: list[str]  # folders that could not be read
+    skipped: list[str]  # junctions that lead nowhere or back up
+
+    def may_hold(self, rel: str) -> bool:
+        """True if this file may exist although it is not in the list."""
+        return any(rel.startswith(folder + os.sep) for folder in (*self.unreadable, *self.skipped))
+
+
+def _walk(root: Path, skip: Path | None) -> Iterator[tuple[str, str]]:
+    """("files" | "unreadable" | "skipped", relative path) for everything below root.
+
+    Path.rglob is no replacement: it leaves out unreadable folders without a word, and
+    their files would look deleted. Junctions are followed as rglob does. Windows itself
+    puts some into the user folders that nobody may read ("My Music" in the documents).
     """
-    files: set[str] = set()
-    unreadable: list[str] = []
-    todo = [""]
+    todo = [("", False)]
     while todo:
-        rel_dir = todo.pop()
+        rel_dir, is_junction = todo.pop()
+        folder = root / rel_dir
+        if skip is not None and os.path.normcase(folder) == os.path.normcase(skip):
+            continue
         try:
-            with os.scandir(root / rel_dir) as entries:
+            if is_junction and is_inside(folder.parent, os.path.realpath(folder)):
+                yield "skipped", rel_dir
+                continue
+            with os.scandir(folder) as entries:
                 for entry in entries:
                     rel = os.path.join(rel_dir, entry.name)
                     if entry.is_dir(follow_symlinks=False):
-                        if rel != skip_dir:
-                            todo.append(rel)
+                        todo.append((rel, entry.is_junction()))
                     elif entry.is_file():
-                        files.add(rel)
+                        yield "files", rel
         except OSError:
-            unreadable.append(rel_dir or ".")
-    return files, unreadable
+            yield ("skipped" if is_junction else "unreadable"), rel_dir or "."
+
+
+def list_files(root: Path, skip: Path | None = None) -> Listing:
+    """All files below root. The folder skip is left out."""
+    found = Listing(set(), [], [])
+    for kind, rel in _walk(root, skip):
+        found.files.add(rel) if kind == "files" else getattr(found, kind).append(rel)
+    return found
 
 
 def has_files(root: Path, ignore: Callable[[str], bool]) -> bool:
     """True if any file below root is worth a backup. False for a folder that is missing or cannot be read."""
-    return any(not ignore(name) for _, _, names in os.walk(root) for name in names)
+    return any(kind == "files" and not ignore(rel) for kind, rel in _walk(root, None))
 
 
 def is_current(src: Path, dst: Path) -> bool:

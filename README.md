@@ -114,6 +114,8 @@ Gibt es so ein Paar schon in den Einstellungen, wird das Icon rot und es wird ni
 Temporaere und Systemdateien werden uebersprungen:
 `~$*`, `*.tmp`, `*.part`, `desktop.ini`, `thumbs.db`
 
+Der eigene Ordner `C:\ProgramData\BackupTool` wird nie gesichert, auch wenn er in einer Quelle liegt.
+
 ---
 
 ## Papierkorb (Recycle Bin)

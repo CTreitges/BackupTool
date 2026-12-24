@@ -83,10 +83,10 @@ def test_an_unreadable_folder_is_reported_and_its_backup_stays(backup, monkeypat
     real = sync_engine.list_files
 
     def without_private(root, **kwargs):
-        files, unreadable = real(root, **kwargs)
+        found = real(root, **kwargs)
         if root == file_copy.long_path(backup.source):
-            return {f for f in files if not f.startswith("private")}, ["private"]
-        return files, unreadable
+            return file_copy.Listing({f for f in found.files if not f.startswith("private")}, ["private"], [])
+        return found
 
     monkeypatch.setattr(sync_engine, "list_files", without_private)
     # Even the second look says the file is gone.
@@ -110,9 +110,9 @@ def test_list_files_names_folders_it_cannot_read(tmp_path, monkeypatch):
         return real(path)
 
     monkeypatch.setattr(file_copy.os, "scandir", scandir)
-    files, unreadable = file_copy.list_files(tmp_path)
-    assert {f.replace("\\", "/") for f in files} == {"ok/a.txt"}
-    assert unreadable == ["locked"]
+    found = file_copy.list_files(tmp_path)
+    assert {f.replace("\\", "/") for f in found.files} == {"ok/a.txt"}
+    assert found.unreadable == ["locked"] and found.skipped == []
 
 
 def test_a_cut_off_copy_is_cleaned_up(backup):

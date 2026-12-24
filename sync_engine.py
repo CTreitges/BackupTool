@@ -9,9 +9,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from config import Config, FolderPair
+from config import Config, FolderPair, PROGRAMDATA_DIR
 from engine_lock import EngineLock
-from file_copy import delete_file, has_files, is_current, is_temp_copy, list_files, long_path, replace_file
+from file_copy import (
+    delete_file, has_files, is_current, is_inside, is_temp_copy, list_files, long_path, replace_file,
+)
 from ipc import write_status
 from pair_check import dest_root, pair_conflicts, pair_notes
 from recycle_bin import RecycleBin
@@ -68,6 +70,7 @@ class SyncEngine:
         # What went wrong, by the job that reported it: each job replaces only its own entries.
         self._errors: dict[str, list[str]] = {"scan": [], "event": [], "purge": [], "scheduler": []}
         self._status_lock = threading.Lock()
+        self._status_unwritable = False
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -150,9 +153,23 @@ class SyncEngine:
         with self._status_lock:
             self._status["errors"] = [msg for messages in self._errors.values() for msg in messages]
             try:
-                write_status(copy.deepcopy(self._status))
+                write_status(self._status, tries=1 if self._status_unwritable else 10)
+                self._status_unwritable = False
             except Exception:
-                log.exception("Failed to write status.json")
+                if not self._status_unwritable:
+                    log.exception("Failed to write status.json")
+                self._status_unwritable = True
+
+    def snapshot(self) -> dict:
+        """The status as it is, also when status.json cannot be written."""
+        with self._status_lock:
+            return copy.deepcopy(self._status)
+
+    def _shorten(self, messages: list[str]) -> list[str]:
+        """The first messages for the status; the log holds all of them."""
+        if len(messages) <= self.MAX_NAMED:
+            return messages
+        return [*messages[:self.MAX_NAMED], f"... and {len(messages) - self.MAX_NAMED} more, see the log"]
 
     def _recycle_bin(self, pair: FolderPair) -> RecycleBin:
         with self._lock:
@@ -197,8 +214,8 @@ class SyncEngine:
                 continue
             if event.type == "_stop":
                 break
-            if not self._is_active(event.pair):
-                continue
+            if not self._is_active(event.pair) or is_inside(event.source_path, PROGRAMDATA_DIR):
+                continue  # our own log and status: a backup of them would change them again
             if not self._enter():
                 continue  # the other process sees the same change
             try:
@@ -329,16 +346,18 @@ class SyncEngine:
 
         # Build relative path sets
         failed: list[str] = []
-        src_rel, unreadable = list_files(src_root)
-        if "." in unreadable:
+        source = list_files(src_root, skip=long_path(PROGRAMDATA_DIR))
+        src_rel = source.files
+        if "." in source.unreadable:
             raise PairError("Source not readable, its backup is left alone")
-        failed += [f"Folder not readable: {rel}" for rel in unreadable]
+        failed += [f"Folder not readable: {rel}" for rel in source.unreadable]
         try:
             dst_root.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise PairError(f"Destination not reachable: {pair.destination} ({_reason(exc)})") from exc
-        dst_rel, dst_unreadable = list_files(dst_root, skip_dir=config.recycle_bin_subdir)
-        failed += [f"Folder not readable in the destination: {rel}" for rel in dst_unreadable]
+        dest = list_files(dst_root, skip=dst_root / config.recycle_bin_subdir)
+        dst_rel = dest.files
+        failed += [f"Folder not readable in the destination: {rel}" for rel in dest.unreadable]
 
         for rel in [r for r in dst_rel if is_temp_copy(os.path.basename(r))]:
             # Left over from a copy that was cut off; under the lock no copy is running.
@@ -381,8 +400,8 @@ class SyncEngine:
                 self._update_pair_status(pair.id, progress=done)
 
         # Move orphans to recycle bin (only if source truly doesn't exist)
-        # A folder that cannot be read may still hold the file, then nothing is moved.
-        orphans = set() if unreadable or note else dst_rel - src_rel
+        # A folder that cannot be read may still hold the file, then its backup stays.
+        orphans = set() if note else {rel for rel in dst_rel - src_rel if not source.may_hold(rel)}
         for rel in sorted(orphans):
             if self._is_outdated(config):
                 return failed
@@ -406,10 +425,7 @@ class SyncEngine:
             for msg in failed:
                 log.error("%s: %s", pair.source, msg)
             self._update_pair_status(pair.id, state="error", error=f"{len(failed)} problem(s), see Status and log")
-            if len(failed) > self.MAX_NAMED:
-                rest = len(failed) - self.MAX_NAMED
-                failed = [*failed[:self.MAX_NAMED], f"... and {rest} more, see the log"]
-            return [f"{pair.source}: {msg}" for msg in failed]
+            return [f"{pair.source}: {msg}" for msg in self._shorten(failed)]
 
         import datetime
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -508,4 +524,4 @@ class SyncEngine:
         import datetime
         with self._status_lock:
             self._status["last_purge"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._set_errors("purge", errors)
+        self._set_errors("purge", self._shorten(errors))

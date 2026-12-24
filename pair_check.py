@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from config import Config, FolderPair
+from file_copy import is_inside
 
 
 def dest_root(pair: FolderPair) -> Path:
@@ -12,17 +13,8 @@ def dest_root(pair: FolderPair) -> Path:
     return Path(pair.destination) / Path(pair.source).name
 
 
-def _parts(path: str | Path) -> tuple[str, ...]:
-    return Path(os.path.normcase(os.path.abspath(path))).parts
-
-
-def _inside(path: str | Path, folder: str | Path) -> bool:
-    """True if path is folder itself or lies somewhere below it."""
-    return _parts(path)[:len(_parts(folder))] == _parts(folder)
-
-
 def _share_target(a: FolderPair, b: FolderPair) -> bool:
-    return _inside(dest_root(a), dest_root(b)) or _inside(dest_root(b), dest_root(a))
+    return is_inside(dest_root(a), dest_root(b)) or is_inside(dest_root(b), dest_root(a))
 
 
 def _complete(config: Config) -> list[FolderPair]:
@@ -41,9 +33,9 @@ def pair_conflicts(config: Config) -> dict[str, str]:
         if not pair.enabled:
             continue
         target = dest_root(pair)
-        source = next((p.source for p in pairs if _inside(p.source, target)), None)
+        source = next((p.source for p in pairs if is_inside(p.source, target)), None)
         rival = next((p for p in pairs if p is not pair and p.enabled and _share_target(pair, p)), None)
-        if _inside(target, pair.source):
+        if is_inside(target, pair.source):
             conflicts[pair.id] = f"The backup folder {target} lies in the source. Choose another destination."
         elif source:
             conflicts[pair.id] = f"The source {source} lies in the backup folder {target}. Choose another destination."

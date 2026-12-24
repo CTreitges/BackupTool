@@ -17,9 +17,9 @@ SERVICE_NAME = "BackupToolSvc"
 # status.json helpers
 # ------------------------------------------------------------------
 
-def _patiently(action: Callable[[], Any]) -> Any:
+def _patiently(action: Callable[[], Any], tries: int = 10) -> Any:
     """Windows refuses to replace a file while it is read, and the other way round: try again shortly."""
-    for _ in range(9):
+    for _ in range(tries - 1):
         try:
             return action()
         except PermissionError:
@@ -36,11 +36,12 @@ def read_status() -> dict[str, Any]:
         return {}
 
 
-def write_status(data: dict[str, Any]) -> None:
+def write_status(data: dict[str, Any], tries: int = 10) -> None:
     STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATUS_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    _patiently(lambda: os.replace(tmp, STATUS_PATH))
+    # ASCII only: Windows allows file names that are no valid Unicode
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _patiently(lambda: os.replace(tmp, STATUS_PATH), tries)
 
 
 # ------------------------------------------------------------------
