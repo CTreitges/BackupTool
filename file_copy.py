@@ -61,6 +61,11 @@ def list_files(root: Path, skip_dir: str = "") -> tuple[set[str], list[str]]:
     return files, unreadable
 
 
+def has_files(root: Path, ignore: Callable[[str], bool]) -> bool:
+    """True if any file below root is worth a backup. False for a folder that is missing or cannot be read."""
+    return any(not ignore(name) for _, _, names in os.walk(root) for name in names)
+
+
 def is_current(src: Path, dst: Path) -> bool:
     """True if dst already holds the content of src."""
     src_stat, dst_stat = src.stat(), dst.stat()

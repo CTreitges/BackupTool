@@ -19,7 +19,7 @@ _IGNORE_PATTERNS = ["~$*", "*.tmp", "*.part", "desktop.ini", "thumbs.db"]
 _DEBOUNCE_SECONDS = 0.5
 
 
-def _should_ignore(path: str) -> bool:
+def should_ignore(path: str) -> bool:
     name = Path(path).name
     return any(fnmatch.fnmatch(name.lower(), pat.lower()) for pat in _IGNORE_PATTERNS)
 
@@ -41,7 +41,7 @@ class SyncEventHandler(FileSystemEventHandler):
         self._lock = threading.Lock()
 
     def _schedule(self, event_type: str, path: str) -> None:
-        if _should_ignore(path):
+        if should_ignore(path):
             return
         with self._lock:
             existing = self._pending.pop(path, None)
@@ -57,7 +57,7 @@ class SyncEventHandler(FileSystemEventHandler):
         self._queue.put(SyncEvent(type=event_type, source_path=path, pair=self._pair, old_path=old_path))
 
     def _schedule_move(self, old_path: str, new_path: str) -> None:
-        if _should_ignore(new_path):
+        if should_ignore(new_path):
             return
         with self._lock:
             # Cancel any pending events for old or new path
@@ -98,9 +98,11 @@ class FolderWatcher:
         enabled_sources = {p.source for p in pairs if p.enabled}
 
         with self._lock:
-            # Remove watches for pairs no longer active
+            # Remove watches for pairs no longer active. A watch also ends by itself when its
+            # drive goes away; it is dropped here and set up again once the source is back.
+            alive = {emitter.watch for emitter in self._observer.emitters if emitter.is_alive()}
             for src in list(self._watches):
-                if src not in enabled_sources:
+                if src not in enabled_sources or self._watches[src] not in alive:
                     self._observer.unschedule(self._watches.pop(src))
                     log.info("Stopped watching: %s", src)
 

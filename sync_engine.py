@@ -10,16 +10,19 @@ from collections.abc import Callable
 from pathlib import Path
 
 from config import Config, FolderPair
-from file_copy import delete_file, is_current, is_temp_copy, list_files, long_path, replace_file
+from file_copy import delete_file, has_files, is_current, is_temp_copy, list_files, long_path, replace_file
 from ipc import write_status
 from recycle_bin import RecycleBin
-from watcher import FolderWatcher, SyncEvent
+from watcher import FolderWatcher, SyncEvent, should_ignore
 
 log = logging.getLogger(__name__)
 
 
 def _reason(exc: OSError) -> str:
     return exc.strerror or str(exc)
+
+
+SOURCE_MISSING = "Source not found, its backup is left alone"
 
 
 class PairError(Exception):
@@ -44,6 +47,7 @@ class SyncEngine:
             "last_full_scan": None,
             "last_purge": None,
             "errors": [],
+            "warnings": [],
             "pair_status": {},
         }
         # What went wrong, by the job that reported it: each job replaces only its own entries.
@@ -194,6 +198,9 @@ class SyncEngine:
         dest = self._dest_path(event.source_path, event.pair)
         if not dest.exists():
             return
+        # Nothing left at all: more likely a lost drive or a signed-out cloud folder than a clean-up.
+        if not has_files(long_path(event.pair.source), should_ignore):
+            return
         with self._file_lock:
             self._move_to_bin(dest, event.pair)
 
@@ -212,12 +219,14 @@ class SyncEngine:
             # The old messages stay visible until it is done.
             self._errors["scan"] += self._errors["event"]
             self._errors["event"] = []
+        self._watcher.update_pairs(pairs)
         errors: list[str] = []
+        warnings: list[str] = []
         for pair in pairs:
             if not pair.enabled:
                 continue
             try:
-                errors += self._scan_pair(pair, recycle_subdir)
+                errors += self._scan_pair(pair, recycle_subdir, warnings)
             except PairError as exc:
                 log.error("%s: %s", pair.source, exc)
                 self._update_pair_status(pair.id, state="error", error=str(exc))
@@ -227,8 +236,11 @@ class SyncEngine:
                 self._update_pair_status(pair.id, state="error", error=str(exc))
                 errors.append(f"Full scan failed for {pair.source}: {exc}")
 
+        if self._stop_event.is_set():
+            return
         import datetime
         with self._status_lock:
+            self._status["warnings"] = warnings
             self._status["last_full_scan"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self._set_errors("scan", errors)
         log.info("Full scan complete")
@@ -241,21 +253,21 @@ class SyncEngine:
             entry.update(kwargs)
         self._flush_status()
 
-    def _scan_pair(self, pair: FolderPair, recycle_subdir: str) -> list[str]:
+    def _scan_pair(self, pair: FolderPair, recycle_subdir: str, warnings: list[str]) -> list[str]:
         """Bring one pair up to date. Returns a message for every file that could not be handled."""
         src_root = long_path(pair.source)
         dst_root = self._dest_root(pair)
 
-        if not src_root.exists():
-            log.warning("Source not found: %s", src_root)
-            self._update_pair_status(pair.id, state="error", error="Source not found")
-            return []
+        if not src_root.is_dir():
+            raise PairError(SOURCE_MISSING)
 
         self._update_pair_status(pair.id, state="scanning", progress=0, total=0)
 
         # Build relative path sets
         failed: list[str] = []
         src_rel, unreadable = list_files(src_root)
+        if "." in unreadable:
+            raise PairError("Source not readable, its backup is left alone")
         failed += [f"Folder not readable: {rel}" for rel in unreadable]
         try:
             dst_root.mkdir(parents=True, exist_ok=True)
@@ -275,6 +287,14 @@ class SyncEngine:
                 except OSError as exc:
                     failed.append(f"Not deleted: {rel} ({_reason(exc)})")
         dst_rel = {rel for rel in dst_rel if not rel.endswith(".meta.json")}
+
+        backed_up = sum(not should_ignore(rel) for rel in dst_rel)
+        if backed_up and not failed and all(should_ignore(rel) for rel in src_rel):
+            msg = f"Source is empty, its backup ({backed_up} files) is left alone"
+            log.warning("%s: %s", pair.source, msg)
+            warnings.append(f"{pair.source}: {msg}")
+            self._update_pair_status(pair.id, state="warning", error=msg)
+            return []
 
         total = len(src_rel) + len(dst_rel - src_rel)
         done = 0
@@ -304,6 +324,8 @@ class SyncEngine:
             dst_file = dst_root / rel
             # Double-check: only move if source really doesn't exist
             if dst_file.exists() and not src_file.exists():
+                if not src_root.is_dir():
+                    raise PairError(SOURCE_MISSING)
                 try:
                     with self._file_lock:
                         self._move_to_bin(dst_file, pair)
@@ -329,7 +351,7 @@ class SyncEngine:
     def _check_reachable(pair: FolderPair, src_root: Path, dst_root: Path) -> None:
         """After a failed file: stop the pair if a whole side is gone, instead of trying every file."""
         if not src_root.is_dir():
-            raise PairError(f"Source not found: {pair.source}")
+            raise PairError(SOURCE_MISSING)
         if not dst_root.is_dir():
             raise PairError(f"Destination not reachable: {pair.destination}")
 
@@ -384,6 +406,10 @@ class SyncEngine:
             if key in seen_bins:
                 continue
             seen_bins.add(key)
+            if not has_files(long_path(pair.source), should_ignore):
+                # The recycle bin may hold the only copy of what was in the source.
+                log.warning("Source missing or empty, recycle bin not purged: %s", pair.source)
+                continue
             errors += RecycleBin(cfg, bin_root).purge_expired()
 
         import datetime

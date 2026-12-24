@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -70,7 +71,7 @@ class Backup:
 def backup(tmp_path):
     made = Backup(tmp_path)
     yield made
-    made.engine._watcher.stop()
+    threading.Thread(target=made.engine._watcher.stop, daemon=True).start()  # takes a second, nobody waits
 
 
 @pytest.fixture

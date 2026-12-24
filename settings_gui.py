@@ -207,6 +207,8 @@ class SettingsWindow:
                 state = "OK"
             elif state == "error":
                 state = f"Error: {ps.get('error', '')}"
+            elif state == "warning":
+                state = f"Check: {ps.get('error', '')}"
 
             self._pairs_tree.insert("", "end", iid=pair.id,
                                     values=(icon, pair.source, pair.destination, last_sync, state))

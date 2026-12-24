@@ -13,6 +13,7 @@ EXPIRED = "2020-01-01_000000__old.txt"
 
 
 def _bin_file(backup, name=EXPIRED, read_only=False):
+    backup.write("still there.txt", "x")  # an empty source keeps its recycle bin
     folder = backup.dest / backup.config.recycle_bin_subdir
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / name
