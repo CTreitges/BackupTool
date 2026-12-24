@@ -95,7 +95,13 @@ def test_event_errors_stay_until_the_next_scan_is_done(backup, monkeypatch):
     backup.engine._add_error("event", "Event upsert failed: a.txt")
     seen = []
     real = backup.engine._scan_pair
-    monkeypatch.setattr(backup.engine, "_scan_pair", lambda *a: (backup.engine._flush_status(), seen.append(list(backup.errors)), real(*a)))
+
+    def scan_pair(*args):
+        backup.engine._flush_status()
+        seen.append(list(backup.errors))
+        return real(*args)
+
+    monkeypatch.setattr(backup.engine, "_scan_pair", scan_pair)
     backup.scan()
     assert seen == [["Event upsert failed: a.txt"]]
     assert backup.errors == []

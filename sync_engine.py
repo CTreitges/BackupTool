@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from config import Config, FolderPair
-from file_copy import is_current, long_path, replace_file
+from file_copy import delete_file, is_current, is_temp_copy, list_files, long_path, replace_file
 from ipc import write_status
 from recycle_bin import RecycleBin
 from watcher import FolderWatcher, SyncEvent
@@ -18,7 +18,16 @@ from watcher import FolderWatcher, SyncEvent
 log = logging.getLogger(__name__)
 
 
+def _reason(exc: OSError) -> str:
+    return exc.strerror or str(exc)
+
+
+class PairError(Exception):
+    """The whole folder pair cannot be backed up right now."""
+
+
 class SyncEngine:
+    MAX_NAMED = 20  # files named per pair in the status, the log names all of them
     START_DELAY = 5  # seconds from the start to the first full scan
     POLL_INTERVAL = 30  # seconds between two looks at what is due
 
@@ -208,9 +217,14 @@ class SyncEngine:
             if not pair.enabled:
                 continue
             try:
-                self._scan_pair(pair, recycle_subdir)
+                errors += self._scan_pair(pair, recycle_subdir)
+            except PairError as exc:
+                log.error("%s: %s", pair.source, exc)
+                self._update_pair_status(pair.id, state="error", error=str(exc))
+                errors.append(f"{pair.source}: {exc}")
             except Exception as exc:
                 log.exception("Full scan failed for pair %s", pair.id)
+                self._update_pair_status(pair.id, state="error", error=str(exc))
                 errors.append(f"Full scan failed for {pair.source}: {exc}")
 
         import datetime
@@ -227,61 +241,97 @@ class SyncEngine:
             entry.update(kwargs)
         self._flush_status()
 
-    def _scan_pair(self, pair: FolderPair, recycle_subdir: str) -> None:
+    def _scan_pair(self, pair: FolderPair, recycle_subdir: str) -> list[str]:
+        """Bring one pair up to date. Returns a message for every file that could not be handled."""
         src_root = long_path(pair.source)
         dst_root = self._dest_root(pair)
 
         if not src_root.exists():
             log.warning("Source not found: %s", src_root)
             self._update_pair_status(pair.id, state="error", error="Source not found")
-            return
+            return []
 
         self._update_pair_status(pair.id, state="scanning", progress=0, total=0)
 
         # Build relative path sets
-        src_rel: set[str] = set()
-        for p in src_root.rglob("*"):
-            if p.is_file():
-                src_rel.add(str(p.relative_to(src_root)))
+        failed: list[str] = []
+        src_rel, unreadable = list_files(src_root)
+        failed += [f"Folder not readable: {rel}" for rel in unreadable]
+        try:
+            dst_root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise PairError(f"Destination not reachable: {pair.destination} ({_reason(exc)})") from exc
+        dst_rel, dst_unreadable = list_files(dst_root, skip_dir=recycle_subdir)
+        failed += [f"Folder not readable in the destination: {rel}" for rel in dst_unreadable]
 
-        dst_rel: set[str] = set()
-        if dst_root.exists():
-            for p in dst_root.rglob("*"):
-                if p.is_file():
-                    rel = str(p.relative_to(dst_root))
-                    parts = Path(rel).parts
-                    if parts[0] == recycle_subdir:
-                        continue
-                    if rel.endswith(".meta.json"):
-                        continue
-                    dst_rel.add(rel)
+        for rel in [r for r in dst_rel if is_temp_copy(os.path.basename(r))]:
+            # Left over from a copy that was cut off; under the lock no copy is running.
+            dst_rel.discard(rel)
+            with self._file_lock:
+                try:
+                    delete_file(dst_root / rel)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    failed.append(f"Not deleted: {rel} ({_reason(exc)})")
+        dst_rel = {rel for rel in dst_rel if not rel.endswith(".meta.json")}
 
         total = len(src_rel) + len(dst_rel - src_rel)
         done = 0
         self._update_pair_status(pair.id, total=total)
 
         # Upsert missing/outdated files
-        for rel in src_rel:
-            with self._file_lock:
-                self._sync_file(src_root / rel, dst_root / rel, pair)
+        for rel in sorted(src_rel):
+            if self._stop_event.is_set():
+                return failed
+            src_file = src_root / rel
+            try:
+                with self._file_lock:
+                    self._sync_file(src_file, dst_root / rel, pair)
+            except OSError as exc:
+                self._check_reachable(pair, src_root, dst_root)
+                if src_file.exists():  # otherwise it was deleted since the list was made
+                    failed.append(f"Not copied: {rel} ({_reason(exc)})")
             done += 1
             if done % 50 == 0 or done == len(src_rel):
                 self._update_pair_status(pair.id, progress=done)
 
         # Move orphans to recycle bin (only if source truly doesn't exist)
-        orphans = dst_rel - src_rel
-        for rel in orphans:
+        # A folder that cannot be read may still hold the file, then nothing is moved.
+        orphans = set() if unreadable else dst_rel - src_rel
+        for rel in sorted(orphans):
             src_file = src_root / rel
             dst_file = dst_root / rel
             # Double-check: only move if source really doesn't exist
             if dst_file.exists() and not src_file.exists():
-                with self._file_lock:
-                    self._move_to_bin(dst_file, pair)
+                try:
+                    with self._file_lock:
+                        self._move_to_bin(dst_file, pair)
+                except OSError as exc:
+                    failed.append(f"Not moved to the recycle bin: {rel} ({_reason(exc)})")
             done += 1
+
+        if failed:
+            for msg in failed:
+                log.error("%s: %s", pair.source, msg)
+            self._update_pair_status(pair.id, state="error", error=f"{len(failed)} problem(s), see Status and log")
+            if len(failed) > self.MAX_NAMED:
+                rest = len(failed) - self.MAX_NAMED
+                failed = [*failed[:self.MAX_NAMED], f"... and {rest} more, see the log"]
+            return [f"{pair.source}: {msg}" for msg in failed]
 
         import datetime
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._update_pair_status(pair.id, state="idle", progress=total, last_sync=now)
+        self._update_pair_status(pair.id, state="idle", error="", progress=total, last_sync=now)
+        return []
+
+    @staticmethod
+    def _check_reachable(pair: FolderPair, src_root: Path, dst_root: Path) -> None:
+        """After a failed file: stop the pair if a whole side is gone, instead of trying every file."""
+        if not src_root.is_dir():
+            raise PairError(f"Source not found: {pair.source}")
+        if not dst_root.is_dir():
+            raise PairError(f"Destination not reachable: {pair.destination}")
 
     # ------------------------------------------------------------------
     # Scheduler
