@@ -52,6 +52,35 @@ def test_empty_source_is_yellow_and_the_backup_stays(filled, rest):
     assert status["state"] == "warning" and "2 files" in status["error"]
 
 
+@pytest.mark.parametrize("trouble", ["leftover copy", "locked folder"])
+def test_empty_source_with_trouble_in_the_destination(filled, monkeypatch, trouble):
+    """Whatever else goes wrong there, an empty source moves nothing."""
+    shutil.rmtree(filled.source)
+    filled.source.mkdir()
+    if trouble == "leftover copy":
+        (filled.dest / "~bt-0123abcd.part").write_text("half")
+
+        def refuse(path):
+            raise PermissionError(13, "in use")
+
+        monkeypatch.setattr(sync_engine, "delete_file", refuse)
+    else:
+        (filled.dest / "locked").mkdir()
+        real = os.scandir
+
+        def scandir(path):
+            if str(path).endswith("locked"):
+                raise PermissionError(13, "no access")
+            return real(path)
+
+        monkeypatch.setattr("file_copy.os.scandir", scandir)
+    filled.scan()
+    assert ALL <= _backup_files(filled)
+    assert filled.binned() == {}
+    assert len(filled.errors) == 1
+    assert "is empty" in filled.engine._status["warnings"][0]
+
+
 def test_the_warning_goes_when_the_files_are_back(filled):
     shutil.rmtree(filled.source)
     filled.source.mkdir()
@@ -137,8 +166,8 @@ def test_a_source_that_comes_back_is_watched_again(filled):
     os.rename(away, filled.source)
     filled.scan()
     (filled.source / "later.txt").write_text("y")
-    seen = []
-    assert _wait(lambda: seen.append(filled.engine._event_queue.get(timeout=1)) or "later.txt" in seen[-1].source_path)
+    events = filled.engine._event_queue
+    assert _wait(lambda: not events.empty() and "later.txt" in events.get().source_path)
 
 
 def test_icon_colours():

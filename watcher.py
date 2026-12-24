@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import logging
 import queue
@@ -10,6 +11,7 @@ from typing import Callable
 
 from watchdog.events import FileSystemEventHandler, FileSystemEvent
 from watchdog.observers import Observer
+from watchdog.observers.api import ObservedWatch
 
 from config import FolderPair
 
@@ -119,7 +121,15 @@ class FolderWatcher:
                     log.warning("Source path does not exist, skipping: %s", pair.source)
                     continue
                 handler = SyncEventHandler(pair, self._queue)
-                watch = self._observer.schedule(handler, str(src_path), recursive=True)
+                try:
+                    watch = self._observer.schedule(handler, str(src_path), recursive=True)
+                except Exception:  # watchdog raises more than OSError here
+                    # No access, for example. One such source must not cost the other pairs their backup;
+                    # the full scan reports it, and the next one tries again.
+                    log.exception("Cannot watch %s", pair.source)
+                    with contextlib.suppress(KeyError):
+                        self._observer.remove_handler_for_watch(handler, ObservedWatch(str(src_path), recursive=True))
+                    continue
                 self._watches[pair.source] = (watch, pair)
                 log.info("Watching: %s", pair.source)
 

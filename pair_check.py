@@ -13,28 +13,54 @@ def dest_root(pair: FolderPair) -> Path:
     return Path(pair.destination) / Path(pair.source).name
 
 
-def _share_target(a: FolderPair, b: FolderPair) -> bool:
-    return is_inside(dest_root(a), dest_root(b)) or is_inside(dest_root(b), dest_root(a))
+def _share_target(a: FolderPair, b: FolderPair, look: bool = False) -> bool:
+    """look: also ask the drives whether two names (drive letter and network path) are the same folder."""
+    one, two = dest_root(a), dest_root(b)
+    if is_inside(one, two) or is_inside(two, one):
+        return True
+    try:
+        return look and os.path.samefile(one, two)
+    except OSError:
+        return False
+
+
+def _holds_source(target: Path, other: FolderPair) -> bool:
+    """True if a source lies below a backup folder. The folder itself is fine: a second backup of the backup."""
+    return is_inside(other.source, target) and not is_inside(target, other.source)
+
+
+def _goes_in_circles(pair: FolderPair, pairs: list[FolderPair]) -> bool:
+    """True if the backup of a pair is copied on until it reaches its own source again."""
+    seen: set[str] = set()
+    todo = [pair]
+    while todo:
+        target = dest_root(todo.pop())
+        for other in pairs:
+            if is_inside(target, other.source):
+                if other is pair:
+                    return True
+                if other.id not in seen:
+                    seen.add(other.id)
+                    todo.append(other)
+    return False
 
 
 def _complete(config: Config) -> list[FolderPair]:
     return [p for p in config.folder_pairs if p.source and p.destination]
 
 
-def pair_conflicts(config: Config) -> dict[str, str]:
+def pair_conflicts(config: Config, look: bool = False) -> dict[str, str]:
     """Enabled pairs that must not run, by id, with the reason.
 
     A full scan moves everything out of the backup folder that is not in the source. So no
     other backup and no source may lie in there, and the backup may not lie in its source.
     """
-    pairs = _complete(config)
+    pairs = [p for p in _complete(config) if p.enabled]
     conflicts: dict[str, str] = {}
     for pair in pairs:
-        if not pair.enabled:
-            continue
         target = dest_root(pair)
-        source = next((p.source for p in pairs if is_inside(p.source, target)), None)
-        rival = next((p for p in pairs if p is not pair and p.enabled and _share_target(pair, p)), None)
+        source = next((p.source for p in pairs if _holds_source(target, p)), None)
+        rival = next((p for p in pairs if p is not pair and _share_target(pair, p, look)), None)
         if is_inside(target, pair.source):
             conflicts[pair.id] = f"The backup folder {target} lies in the source. Choose another destination."
         elif source:
@@ -44,6 +70,8 @@ def pair_conflicts(config: Config) -> dict[str, str]:
                 f"{pair.source} and {rival.source} would share the backup folder {target}. "
                 "Choose another destination for one of them."
             )
+        elif _goes_in_circles(pair, pairs):
+            conflicts[pair.id] = f"The backup of {pair.source} ends up in its own source again. Choose another destination."
     return conflicts
 
 
@@ -57,7 +85,7 @@ def pair_notes(config: Config) -> dict[str, str]:
     for pair in pairs:
         if not pair.enabled:
             continue
-        rival = next((p for p in pairs if p is not pair and not p.enabled and _share_target(pair, p)), None)
+        rival = next((p for p in pairs if not p.enabled and (_share_target(pair, p) or _holds_source(dest_root(pair), p))), None)
         if not Path(os.path.abspath(pair.source)).name:
             notes[pair.id] = (
                 f"The source is a whole drive, its files lie directly in {pair.destination}. "
@@ -65,7 +93,7 @@ def pair_notes(config: Config) -> dict[str, str]:
             )
         elif rival:
             notes[pair.id] = (
-                f"The switched-off pair {rival.source} uses the same backup folder. "
+                f"The switched-off pair {rival.source} has files in the same backup folder. "
                 "Deleted files stay in the backup until you remove that pair or change its destination."
             )
     return notes

@@ -1,6 +1,5 @@
 """Pairs whose backup folders overlap must not clear away each other's files."""
-import os
-import time
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -44,6 +43,9 @@ def _judge(*pairs):
         ([("C:/Docs/Docs", "C:/")], ["conflict"]),
         ([("C:/A/Docs", "D:/"), ("D:/Docs/Mine", "E:/Bak")], ["conflict", "ok"]),
         ([("C:/A/Docs", "X:/Bak"), ("X:/Bak", "Y:/Second")], ["ok", "ok"]),
+        ([("C:/A/Docs", "X:/Bak"), ("X:/Bak/Docs", "Y:/Second")], ["ok", "ok"]),
+        ([("C:/A", "X:/"), ("X:/", "C:/A")], ["conflict", "conflict"]),
+        ([("C:/A", "D:/B"), ("D:/B", "E:/C"), ("E:/C", "C:/A")], ["conflict"] * 3),
     ],
 )
 def test_which_pairs_get_in_each_others_way(pairs, expected):
@@ -53,6 +55,27 @@ def test_which_pairs_get_in_each_others_way(pairs, expected):
 def test_a_switched_off_pair_with_the_same_folder():
     old, new = _pair("C:/A/Docs", "X:/Bak", enabled=False), _pair("D:/Docs", "X:/Bak")
     assert _judge(old, new) == ["ok", "note"]
+
+
+def test_a_switched_off_pair_whose_source_lies_in_the_backup():
+    """Its files are not ours, so nothing may be cleared there."""
+    assert _judge(_pair("C:/A/Docs", "D:/"), _pair("D:/Docs/Mine", "E:/Bak", enabled=False)) == ["note", "ok"]
+    assert _judge(_pair("C:/A/Docs", "D:/"), _pair("D:/Docs", "E:/Bak", enabled=False)) == ["ok", "ok"]
+
+
+def test_the_backup_of_a_backup(tmp_path):
+    source = tmp_path / "Docs"
+    source.mkdir()
+    (source / "a.txt").write_text("one")
+    pairs = [_pair(source, tmp_path / "disk"), _pair(tmp_path / "disk/Docs", tmp_path / "nas")]
+    engine = SyncEngine(Config(folder_pairs=pairs))
+    try:
+        engine._full_scan()
+        engine._full_scan()
+        assert (tmp_path / "nas/Docs/a.txt").read_text() == "one"
+        assert engine._status["errors"] == []
+    finally:
+        engine._watcher._observer.stop()
 
 
 @pytest.fixture
@@ -82,6 +105,18 @@ def test_colliding_pairs_are_refused_and_nothing_is_touched(two):
     assert (two.dest / "A.txt").read_text() == "backup of A"
     assert len(two.engine._status["errors"]) == 2
     assert _icon_state(read_status(), True)[0] == "error"
+
+
+def test_the_same_destination_under_two_names(two):
+    """A drive letter and a network path, here a junction."""
+    target = two.root / "target"
+    (target / "Docs").mkdir(parents=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(two.root / "Z"), str(target)], check=True, capture_output=True)
+    two.pairs[1].destination = str(two.root / "Z")
+    two.engine._use_config(Config(folder_pairs=two.pairs))
+    two.engine._full_scan()
+    assert _files(two.dest) == set()
+    assert len(two.engine._status["errors"]) == 2
 
 
 def test_events_and_purge_of_refused_pairs_do_nothing(two):

@@ -143,6 +143,7 @@ def test_the_icon_shows_errors_although_the_status_file_cannot_be_written(backup
     app._icon = SimpleNamespace()
     app._engine_lock = tray_app.threading.Lock()
     app._engine = backup.engine
+    app._start_error = ""
     app._update_icon()
     assert "ERROR" in app._icon.title
 

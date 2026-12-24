@@ -2,6 +2,8 @@
 import os
 import shutil
 import stat
+import threading
+import time
 
 import pytest
 
@@ -112,17 +114,141 @@ def test_the_old_backup_comes_back_if_the_last_step_fails(backup, monkeypatch):
 
 
 def test_a_file_written_to_while_it_is_copied_is_copied_again(backup, monkeypatch):
+    """The copy holds the old content and already the new time, as copy2 reads the time last."""
     source = backup.write("a.txt", "one", age=60)
     changes = ["two"]
 
     def change_once(src, dst):
         if changes:
             source.write_text(changes.pop())
+            shutil.copystat(src, dst)
 
     _copy_that(monkeypatch, change_once)
     backup.scan()
     backup.scan()
     assert (backup.dest / "a.txt").read_text() == "two"
+
+
+@pytest.mark.parametrize("whole_seconds", [False, True])
+def test_two_saves_within_a_second(backup, whole_seconds):
+    """Same size, nearly the same time: the second one was never saved. A NAS may keep whole seconds only."""
+    source = backup.write("a.txt", "AAAA", age=60)
+    backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    start = source.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000
+    dest = backup.dest / "a.txt"
+    os.utime(dest, ns=(start, start if whole_seconds else start + 100_000_000))
+    source.write_text("BBBB")
+    os.utime(source, ns=(start, start + 600_000_000))
+    backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    assert dest.read_text() == "BBBB"
+
+
+def test_a_drive_with_whole_seconds_is_not_read_again_on_every_scan(backup, monkeypatch):
+    source = backup.write("a.txt", "AAAA", age=60)
+    backup.scan()
+    start = source.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000
+    os.utime(source, ns=(start, start + 600_000_000))
+    os.utime(backup.dest / "a.txt", ns=(start, start))
+    monkeypatch.setattr(file_copy.filecmp, "cmp", lambda *a, **k: pytest.fail("compared the content"))
+    backup.scan()
+
+
+def test_versions_of_the_same_second_are_all_kept(backup):
+    for i in range(4):
+        backup.write("a.txt", "x" * (i + 1))
+        backup.engine._handle_upsert(_event(backup, "upsert", "a.txt"))
+    texts = sorted(p.read_text() for p in (backup.dest / "__RecycleBin__").rglob("*") if p.is_file())
+    assert texts == ["x", "xx", "xxx"]
+
+
+def test_scan_and_event_at_once_make_one_version(backup, monkeypatch):
+    backup.write("a.txt", "old", age=60)
+    backup.scan()
+    backup.write("a.txt", "newer")
+    _copy_that(monkeypatch, lambda src, dst: time.sleep(0.2))
+    jobs = [threading.Thread(target=backup.scan),
+            threading.Thread(target=lambda: backup.engine._handle_upsert(_event(backup, "upsert", "a.txt")))]
+    for job in jobs:
+        job.start()
+    for job in jobs:
+        job.join()
+    assert [p.read_text() for p in (backup.dest / "__RecycleBin__").rglob("*") if p.is_file()] == ["old"]
+
+
+def test_a_version_named_meta_json_stays_for_its_time(backup):
+    backup.write("photo.meta.json", "one", age=60)
+    backup.scan()
+    backup.write("photo.meta.json", "second")
+    backup.scan()
+    backup.engine._purge()
+    assert backup.binned() == {"photo.meta.json": "one"}
+
+
+PHOTO = "2020-05-01_143022.jpg"
+
+
+def test_photos_of_a_deleted_folder_are_not_purged_at_once(backup):
+    """Their names look like the time the recycle bin puts in front."""
+    backup.write("keep.txt", "x")
+    photo = backup.write(f"trip/day1/{PHOTO}", "photo")
+    backup.scan()
+    shutil.rmtree(photo.parents[1])
+    backup.engine._handle_delete(_event(backup, "delete", "trip"))  # Windows reports the folder, not its files
+    backup.engine._purge()
+    assert backup.binned() == {f"trip/day1/{PHOTO}": "photo"}
+    assert not (backup.dest / "trip").exists()
+
+
+def test_a_folder_moved_to_the_bin_by_an_older_version(backup):
+    backup.write("keep.txt", "x")
+    recycle = backup.dest / "__RecycleBin__"
+    for folder in ("2020-01-01_000000__old", "2999-01-01_000000__young"):
+        (recycle / folder).mkdir(parents=True)
+        (recycle / folder / PHOTO).write_text("photo")
+    backup.engine._purge()
+    assert [p.parent.name for p in recycle.rglob("*.jpg")] == ["2999-01-01_000000__young"]
+
+
+@pytest.mark.parametrize("way", ["scan", "event"])
+def test_folder_becomes_file_and_back(backup, way):
+    backup.write("keep.txt", "x")
+
+    def update(rel):
+        backup.scan() if way == "scan" else backup.engine._handle_upsert(_event(backup, "upsert", rel))
+
+    backup.write("thing/a.txt", "inside")
+    update("thing/a.txt")
+    shutil.rmtree(backup.source / "thing")
+    backup.write("thing", "a file")
+    update("thing")
+    assert (backup.dest / "thing").read_text() == "a file"
+    (backup.source / "thing").unlink()
+    backup.write("thing/b.txt", "again")
+    update("thing/b.txt")
+    assert (backup.dest / "thing/b.txt").read_text() == "again"
+    assert backup.binned() == {"thing/a.txt": "inside", "thing": "a file"}
+    assert backup.errors == []
+
+
+def test_a_recycle_bin_on_another_drive(backup, monkeypatch, tmp_path):
+    """Only possible by hand in config.json, but it worked before."""
+    backup.config.recycle_bin_subdir = str(tmp_path / "other drive")
+    real = os.rename
+
+    def rename(src, dst):
+        if "other drive" in str(dst):
+            exc = OSError(17, "other drive")
+            exc.winerror = 17
+            raise exc
+        real(src, dst)
+
+    monkeypatch.setattr("recycle_bin.os.rename", rename)
+    backup.write("a.txt", "one", age=60)
+    backup.scan()
+    backup.write("a.txt", "second")
+    backup.scan()
+    assert backup.errors == []
+    assert [p.read_text() for p in (tmp_path / "other drive").rglob("*") if p.is_file()] == ["one"]
 
 
 def test_rename_onto_an_existing_name_keeps_both(backup):

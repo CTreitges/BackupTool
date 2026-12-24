@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,21 @@ log = logging.getLogger(__name__)
 _SEPARATOR = "__"
 _TS_FORMAT = "%Y-%m-%d_%H%M%S"
 _TS_LEN = 17  # len("2026-03-13_143022")
+_OTHER_DRIVE = 17  # ERROR_NOT_SAME_DEVICE
+
+
+def _time_in(name: str) -> datetime | None:
+    if name[_TS_LEN:_TS_LEN + len(_SEPARATOR)] != _SEPARATOR:
+        return None  # a photo may be called 2023-05-01_143022.jpg
+    try:
+        return datetime.strptime(name[:_TS_LEN], _TS_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _binned_at(rel: Path) -> datetime | None:
+    """When a file came into the recycle bin. Older versions moved whole folders, then the folder has the time."""
+    return next((at for name in (rel.name, *rel.parts) if (at := _time_in(name))), None)
 
 
 class RecycleBin:
@@ -50,8 +66,13 @@ class RecycleBin:
         unique_name = self._unique_name(target_dir, base_name)
 
         dest = target_dir / unique_name
-        # Same drive: a rename either happens completely or not at all.
-        os.rename(source_file, dest)
+        # On the same drive a rename either happens completely or not at all.
+        try:
+            os.rename(source_file, dest)
+        except OSError as exc:
+            if getattr(exc, "winerror", 0) != _OTHER_DRIVE:
+                raise
+            shutil.move(source_file, dest)  # config.json may name a recycle bin on another drive
         log.info("Moved %s -> recycle bin as %s", source_file, dest.relative_to(self._bin_root))
         return dest
 
@@ -65,15 +86,9 @@ class RecycleBin:
         for f in self._bin_root.rglob("*"):
             if not f.is_file():
                 continue
-            # .meta.json files are leftovers of a previous format
-            if not f.name.endswith(".meta.json"):
-                try:
-                    ts_str = f.name[:_TS_LEN]
-                    deleted_at = datetime.strptime(ts_str, _TS_FORMAT).replace(tzinfo=timezone.utc)
-                except ValueError:
-                    continue
-                if (now - deleted_at).days < self._config.retention_days:
-                    continue
+            deleted_at = _binned_at(f.relative_to(self._bin_root))
+            if deleted_at is None or (now - deleted_at).days < self._config.retention_days:
+                continue
             try:
                 delete_file(f)
                 log.info("Purged expired file: %s", f.name)

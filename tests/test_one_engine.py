@@ -14,6 +14,7 @@ from engine_lock import EngineLock
 from ipc import read_status
 from sync_engine import SyncEngine
 from tray_app import _icon_state
+from watcher import SyncEvent
 
 
 def _wait(condition, seconds=10):
@@ -129,6 +130,22 @@ def test_a_waiting_engine_neither_copies_nor_writes_the_status(engines, runtime_
     assert _wait(lambda: not tray.waiting)
     assert _wait(lambda: (Path(tray._config.folder_pairs[0].destination) / "Docs/a.txt").exists())
     assert read_status()["state"] == "running"
+
+
+def test_a_single_change_waits_for_the_other_process_too(engines):
+    service, _ = engines
+    pair = service._config.folder_pairs[0]
+    for other_works in (True, False):
+        other = EngineLock()
+        assert other.enter()
+        if not other_works:
+            other.leave()
+        service._event_queue.put(SyncEvent("upsert", str(Path(pair.source) / "a.txt"), pair))
+        service._event_queue.put(SyncEvent("_stop", "", None))
+        service._worker()
+        assert (Path(pair.destination) / "Docs/a.txt").exists() != other_works
+        if other_works:
+            other.leave()
 
 
 def test_a_running_copy_keeps_the_lock_beyond_stop(engines, monkeypatch):

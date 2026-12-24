@@ -105,7 +105,9 @@ Die Sicherung liegt immer unter `Zielordner\Name des Quellordners`. Darum lehnt 
 
 - zwei Quellordner mit gleichem Namen und demselben Zielordner -- nimm fuer einen ein anderes Ziel
 - ein ganzes Laufwerk als Quelle -- waehle einen Ordner. Ein schon eingerichtetes Laufwerk wird weiter kopiert, geloeschte Dateien bleiben dann aber in der Sicherung
-- eine Sicherung, die in ihrer eigenen Quelle liegt
+- eine Sicherung, die in ihrer eigenen Quelle liegt, auch ueber den Umweg eines anderen Paars
+
+Erlaubt ist die Sicherung einer Sicherung: ein zweites Paar darf den Sicherungsordner des ersten als Quelle haben.
 
 Gibt es so ein Paar schon in den Einstellungen, wird das Icon rot und es wird nichts angefasst, bis du es aenderst.
 

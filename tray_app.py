@@ -100,6 +100,7 @@ class TrayApp:
         self._stop_event = threading.Event()
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True, name="tray-poll")
         self._engine = None
+        self._start_error = ""
         self._engine_lock = threading.Lock()
         self._last_config_mtime = 0.0
 
@@ -117,15 +118,22 @@ class TrayApp:
                 from config import CONFIG_PATH
                 from sync_engine import SyncEngine
                 config = load_config()
-                self._engine = SyncEngine(config, exclusive=True)
-                self._engine.start()
+                engine = SyncEngine(config, exclusive=True)
+                try:
+                    engine.start()
+                except Exception:
+                    engine.stop()  # gives the lock back to the service
+                    raise
+                self._engine = engine
+                self._start_error = ""
                 try:
                     self._last_config_mtime = CONFIG_PATH.stat().st_mtime
                 except OSError:
                     pass
                 log.info("Embedded SyncEngine started")
-            except Exception:
+            except Exception as exc:
                 log.exception("Failed to start embedded SyncEngine")
+                self._start_error = f"Sync could not start: {exc}"
 
     def _stop_embedded_engine(self) -> None:
         with self._engine_lock:
@@ -225,6 +233,8 @@ class TrayApp:
             waiting = running and self._engine.waiting
             # What the own engine knows counts, status.json may be out of date or not writable.
             status = self._engine.snapshot() if running and not waiting else read_status()
+            if self._start_error:
+                status = {"errors": [self._start_error]}
         state, tooltip = _icon_state(status, running, waiting)
         self._icon.icon = _icon(state)
         self._icon.title = tooltip

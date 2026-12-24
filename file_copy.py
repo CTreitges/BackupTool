@@ -13,6 +13,8 @@ from typing import NamedTuple
 # A new copy is written under such a name next to its target.
 _TEMP_PREFIX = "~bt-"
 _TEMP_SUFFIX = ".part"
+# Windows keeps these two in the root of a drive, locked or with the rubbish of all users.
+_DRIVE_FOLDERS = {"system volume information", "$recycle.bin"}
 
 
 def long_path(path: str | Path) -> Path:
@@ -47,7 +49,7 @@ class Listing(NamedTuple):
 
     files: set[str]
     unreadable: list[str]  # folders that could not be read
-    skipped: list[str]  # junctions that lead nowhere or back up
+    skipped: list[str]  # junctions that lead nowhere or back up, folders of Windows
 
     def may_hold(self, rel: str) -> bool:
         """True if this file may exist although it is not in the list."""
@@ -74,7 +76,9 @@ def _walk(root: Path, skip: Path | None) -> Iterator[tuple[str, str]]:
             with os.scandir(folder) as entries:
                 for entry in entries:
                     rel = os.path.join(rel_dir, entry.name)
-                    if entry.is_dir(follow_symlinks=False):
+                    if rel.lower() in _DRIVE_FOLDERS:
+                        yield "skipped", rel
+                    elif entry.is_dir(follow_symlinks=False):
                         todo.append((rel, entry.is_junction()))
                     elif entry.is_file():
                         yield "files", rel
@@ -95,14 +99,16 @@ def has_files(root: Path, ignore: Callable[[str], bool]) -> bool:
     return any(kind == "files" and not ignore(rel) for kind, rel in _walk(root, None))
 
 
-def is_current(src: Path, dst: Path) -> bool:
-    """True if dst already holds the content of src."""
+def is_current(src: Path, dst: Path, just_changed: bool = False) -> bool:
+    """True if dst already holds the content of src. just_changed: do not trust a time that is only nearly the same."""
     src_stat, dst_stat = src.stat(), dst.stat()
     if src_stat.st_size != dst_stat.st_size:
         return False
-    if abs(src_stat.st_mtime - dst_stat.st_mtime) < 1:
+    apart = abs(src_stat.st_mtime - dst_stat.st_mtime)
+    is_coarse = dst_stat.st_mtime_ns % 1_000_000_000 == 0  # some drives keep whole seconds, FAT every second one
+    if apart < 0.01 or (is_coarse and apart < 2 and not just_changed):
         return True
-    # Another time alone is no new version (FAT rounds to 2 seconds, a cloud client may touch files).
+    # Another time alone is no new version (a cloud client may touch files).
     if not filecmp.cmp(src, dst, shallow=False):
         return False
     try:
@@ -135,7 +141,7 @@ def replace_file(src: Path, dst: Path, set_aside: Callable[[], Path]) -> None:
             os.rename(temp, dst)
         except OSError:
             if old is not None:
-                os.rename(old, dst)
+                shutil.move(old, dst)
             raise
     except BaseException:
         if temp.exists():

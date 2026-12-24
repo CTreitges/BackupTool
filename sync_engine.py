@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import os
@@ -53,7 +54,8 @@ class SyncEngine:
         self._standby = False  # another process is backing up
         self._lock = threading.Lock()
         self._use_config(config)
-        self._scan_lock = threading.Lock()
+        self._worker_thread: threading.Thread | None = None
+        self._scheduler_thread: threading.Thread | None = None
         # Full scan and watcher may reach the same file at the same time.
         self._file_lock = threading.Lock()
         self._event_queue: queue.Queue[SyncEvent] = queue.Queue()
@@ -90,11 +92,11 @@ class SyncEngine:
         return got
 
     def start(self) -> None:
+        self._watcher.update_pairs(self._config.folder_pairs)
         if self._enter():
             self._keeps_lock = self._exclusive
             if not self._exclusive:
                 self._engine_lock.leave()
-        self._watcher.update_pairs(self._config.folder_pairs)
         self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="sync-worker")
         self._scheduler_thread = threading.Thread(target=self._scheduler, daemon=True, name="sync-scheduler")
         self._worker_thread.start()
@@ -106,8 +108,9 @@ class SyncEngine:
         self._stop_event.set()
         self._event_queue.put(SyncEvent(type="_stop", source_path="", pair=None))  # type: ignore[arg-type]
         self._watcher.stop()
-        self._worker_thread.join(timeout=10)
-        self._scheduler_thread.join(timeout=10)
+        for thread in (self._worker_thread, self._scheduler_thread):
+            if thread is not None:
+                thread.join(timeout=10)
         self._set_state("stopped")
         if self._keeps_lock:
             self._keeps_lock = False
@@ -195,10 +198,26 @@ class SyncEngine:
         rel_dir = str(dest.relative_to(self._dest_root(pair)).parent)
         return self._recycle_bin(pair).move_to_bin(dest, str(dest), pair.id, rel_dir="" if rel_dir == "." else rel_dir)
 
-    def _sync_file(self, src: Path, dest: Path, pair: FolderPair) -> None:
+    def _move_folder_to_bin(self, folder: Path, pair: FolderPair) -> None:
+        """Move the files of a backup folder one by one: each needs its own time in the recycle bin."""
+        for rel in list_files(folder).files:
+            self._move_to_bin(folder / rel, pair)
+        for path, _, _ in os.walk(folder, topdown=False):
+            with contextlib.suppress(OSError):
+                os.rmdir(path)
+
+    def _sync_file(self, src: Path, dest: Path, pair: FolderPair, just_changed: bool = False) -> None:
         """Bring one backup file up to date. Its old version goes to the recycle bin."""
-        if dest.exists() and is_current(src, dest):
-            return
+        if dest.is_dir():
+            self._move_folder_to_bin(dest, pair)  # the source has a file of this name now
+        elif dest.exists():
+            if is_current(src, dest, just_changed):
+                return
+        elif not dest.parent.is_dir():
+            root = self._dest_root(pair)
+            for parent in dest.relative_to(root).parents:
+                if (root / parent).is_file():  # the source has a folder of this name now
+                    self._move_to_bin(root / parent, pair)
         replace_file(src, dest, set_aside=lambda: self._move_to_bin(dest, pair))
         log.debug("Copied %s → %s", src, dest)
 
@@ -241,7 +260,7 @@ class SyncEngine:
         if not src.is_file():
             return
         with self._file_lock:
-            self._sync_file(src, self._dest_path(event.source_path, event.pair), event.pair)
+            self._sync_file(src, self._dest_path(event.source_path, event.pair), event.pair, just_changed=True)
 
     def _handle_move(self, event: SyncEvent) -> None:
         """Handle rename/move: rename in dest. A backup that already has the new name goes to the recycle bin."""
@@ -273,17 +292,23 @@ class SyncEngine:
         if not has_files(long_path(event.pair.source), should_ignore):
             return
         with self._file_lock:
-            self._move_to_bin(dest, event.pair)
+            if dest.is_dir():  # Windows does not say whether a file or a folder was deleted
+                self._move_folder_to_bin(dest, event.pair)
+            else:
+                self._move_to_bin(dest, event.pair)
 
     # ------------------------------------------------------------------
     # Full scan
     # ------------------------------------------------------------------
 
     def _full_scan(self) -> None:
-        with self._scan_lock:
-            with self._lock:
-                config = self._config
-            self._scan_all(config)
+        with self._lock:
+            config = self._config
+        conflicts = pair_conflicts(config, look=True)
+        with self._lock:
+            if self._config is config:
+                self._conflicts = conflicts
+        self._scan_all(config)
 
     def _is_outdated(self, config: Config) -> bool:
         """True if a scan with this config should end: the engine stops or has new settings."""
@@ -372,12 +397,12 @@ class SyncEngine:
         dst_rel = {rel for rel in dst_rel if not rel.endswith(".meta.json")}
 
         backed_up = sum(not should_ignore(rel) for rel in dst_rel)
-        if backed_up and not failed and all(should_ignore(rel) for rel in src_rel):
+        if backed_up and not source.unreadable and all(should_ignore(rel) for rel in src_rel):
             msg = f"Source is empty, its backup ({backed_up} files) is left alone"
             log.warning("%s: %s", pair.source, msg)
             warnings.append(f"{pair.source}: {msg}")
             self._update_pair_status(pair.id, state="warning", error=msg)
-            return []
+            return [f"{pair.source}: {problem}" for problem in self._shorten(failed)]
 
         total = len(src_rel) + len(dst_rel - src_rel)
         done = 0

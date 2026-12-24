@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -30,17 +31,27 @@ class LogFile(RotatingFileHandler):
             self.stream.close()
             self.stream = None
 
+    def _open(self):
+        for _ in range(20):  # the other process may be renaming it at this moment
+            try:
+                return super()._open()
+            except PermissionError:
+                time.sleep(0.005)
+        return super()._open()
+
     def doRollover(self) -> None:
         if self.stream:
             self.stream.close()
             self.stream = None
         probe = self.baseFilename + ".rolling"
         try:
+            if os.path.getsize(self.baseFilename) < self.maxBytes // 2:
+                return  # the other process has just done it
             os.rename(self.baseFilename, probe)
             os.rename(probe, self.baseFilename)
+            super().doRollover()
         except OSError:
-            return  # open in another program: go on in this file, the next line tries again
-        super().doRollover()
+            pass  # open in another program: go on in this file, the next line tries again
 
 
 def setup_logger(name: str, config: Config | None = None) -> logging.Logger:
