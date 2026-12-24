@@ -62,32 +62,45 @@ def _load_icon(name: str, fallback_color: tuple[int, int, int]) -> Image.Image:
     return _make_circle_icon(fallback_color)
 
 
-_ICON_RUNNING = None
-_ICON_STOPPED = None
-_ICON_ERROR = None
+_ICONS: dict[str, Image.Image] = {}
 
 
-def _get_icons() -> tuple[Image.Image, Image.Image, Image.Image]:
-    global _ICON_RUNNING, _ICON_STOPPED, _ICON_ERROR
-    if _ICON_RUNNING is None:
-        _ICON_RUNNING = _load_icon("icon_active.png", (0, 180, 0))
-        _ICON_STOPPED = _load_icon("icon_paused.png", (120, 120, 120))
-        _ICON_ERROR = _load_icon("icon_error.png", (200, 0, 0))
-    return _ICON_RUNNING, _ICON_STOPPED, _ICON_ERROR
+def _icon(state: str) -> Image.Image:
+    if not _ICONS:
+        _ICONS["running"] = _load_icon("icon_active.png", (0, 180, 0))
+        _ICONS["stopped"] = _load_icon("icon_paused.png", (120, 120, 120))
+        _ICONS["warning"] = _make_circle_icon((240, 180, 0))
+        _ICONS["error"] = _load_icon("icon_error.png", (200, 0, 0))
+    return _ICONS[state]
+
+
+def _icon_state(status: dict, engine_running: bool, waiting: bool = False) -> tuple[str, str]:
+    """Which icon to show, and its tooltip. waiting: the service or a second app backs up right now."""
+    errors = status.get("errors", [])
+    warnings = status.get("warnings", [])
+    if errors:
+        return "error", f"BackupTool – ERROR ({len(errors)} error(s))"
+    if warnings:
+        return "warning", f"BackupTool – Please check ({len(warnings)} warning(s))"
+    if engine_running and waiting:
+        return "running", "BackupTool – Another BackupTool process is syncing"
+    if engine_running:
+        return "running", "BackupTool – Running"
+    return "stopped", "BackupTool – Stopped"
 
 
 class TrayApp:
     def __init__(self) -> None:
-        icon_running, _, _ = _get_icons()
         self._icon = pystray.Icon(
             "BackupTool",
-            icon_running,
+            _icon("running"),
             "BackupTool",
             menu=self._build_menu(),
         )
         self._stop_event = threading.Event()
         self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True, name="tray-poll")
         self._engine = None
+        self._start_error = ""
         self._engine_lock = threading.Lock()
         self._last_config_mtime = 0.0
 
@@ -105,15 +118,22 @@ class TrayApp:
                 from config import CONFIG_PATH
                 from sync_engine import SyncEngine
                 config = load_config()
-                self._engine = SyncEngine(config)
-                self._engine.start()
+                engine = SyncEngine(config, exclusive=True)
+                try:
+                    engine.start()
+                except Exception:
+                    engine.stop()  # gives the lock back to the service
+                    raise
+                self._engine = engine
+                self._start_error = ""
                 try:
                     self._last_config_mtime = CONFIG_PATH.stat().st_mtime
                 except OSError:
                     pass
                 log.info("Embedded SyncEngine started")
-            except Exception:
+            except Exception as exc:
                 log.exception("Failed to start embedded SyncEngine")
+                self._start_error = f"Sync could not start: {exc}"
 
     def _stop_embedded_engine(self) -> None:
         with self._engine_lock:
@@ -208,21 +228,13 @@ class TrayApp:
                 pass
 
     def _update_icon(self) -> None:
-        icon_running, icon_stopped, icon_error = _get_icons()
-        status = read_status()
-
-        errors = status.get("errors", [])
-        engine_running = self._is_engine_running()
-
-        if errors:
-            img = icon_error
-            tooltip = f"BackupTool – ERROR ({len(errors)} error(s))"
-        elif engine_running:
-            img = icon_running
-            tooltip = "BackupTool – Running"
-        else:
-            img = icon_stopped
-            tooltip = "BackupTool – Stopped"
-
-        self._icon.icon = img
+        with self._engine_lock:
+            running = self._engine is not None
+            waiting = running and self._engine.waiting
+            # What the own engine knows counts, status.json may be out of date or not writable.
+            status = self._engine.snapshot() if running and not waiting else read_status()
+            if self._start_error:
+                status = {"errors": [self._start_error]}
+        state, tooltip = _icon_state(status, running, waiting)
+        self._icon.icon = _icon(state)
         self._icon.title = tooltip

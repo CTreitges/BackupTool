@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import Config
+from file_copy import delete_file, long_path, own_files, remove_empty_folders
 
 log = logging.getLogger(__name__)
 
@@ -16,12 +17,30 @@ log = logging.getLogger(__name__)
 _SEPARATOR = "__"
 _TS_FORMAT = "%Y-%m-%d_%H%M%S"
 _TS_LEN = 17  # len("2026-03-13_143022")
+_OTHER_DRIVE = 17  # ERROR_NOT_SAME_DEVICE
+
+
+def _time_in(name: str) -> datetime | None:
+    if name[_TS_LEN:_TS_LEN + len(_SEPARATOR)] != _SEPARATOR:
+        return None  # a photo may be called 2023-05-01_143022.jpg
+    try:
+        return datetime.strptime(name[:_TS_LEN], _TS_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _binned_at(rel: Path) -> datetime | None:
+    """When a file came into the recycle bin. Older versions moved whole folders, then the folder has the time.
+
+    The latest time counts: a file or folder may have been called like that before.
+    """
+    return max(filter(None, map(_time_in, rel.parts)), default=None)
 
 
 class RecycleBin:
     def __init__(self, config: Config, bin_root: Path) -> None:
         self._config = config
-        self._bin_root = bin_root
+        self._bin_root = long_path(bin_root)
 
     def _unique_name(self, target_dir: Path, base_name: str) -> str:
         candidate = base_name
@@ -34,8 +53,10 @@ class RecycleBin:
         return candidate
 
     def move_to_bin(self, source_file: Path, original_path: str, pair_id: str,
-                    rel_dir: str = "") -> None:
-        """Move a file to the recycle bin, preserving subfolder structure.
+                    rel_dir: str = "") -> Path:
+        """Move a file to the recycle bin, preserving subfolder structure. Returns its new place.
+
+        Raises OSError if that fails; the file is then still where it was.
 
         rel_dir: relative directory path within the sync root (e.g. "sub1/sub2").
                  The file will be placed in __RecycleBin__/sub1/sub2/timestamp__file.ext
@@ -48,41 +69,40 @@ class RecycleBin:
         unique_name = self._unique_name(target_dir, base_name)
 
         dest = target_dir / unique_name
+        # On the same drive a rename either happens completely or not at all.
         try:
-            shutil.move(str(source_file), str(dest))
-        except Exception:
-            log.exception("Failed to move %s to recycle bin", source_file)
-            return
-
+            os.rename(source_file, dest)
+        except OSError as exc:
+            if getattr(exc, "winerror", 0) != _OTHER_DRIVE:
+                raise
+            shutil.copy2(source_file, dest)  # config.json may name a recycle bin on another drive
+            try:
+                delete_file(source_file)
+            except OSError:
+                delete_file(dest)
+                raise
         log.info("Moved %s -> recycle bin as %s", source_file, dest.relative_to(self._bin_root))
+        return dest
 
-    def purge_expired(self) -> None:
+    def purge_expired(self) -> list[str]:
+        """Delete expired files. Returns the ones that could not be deleted; they never stop the rest."""
+        failed: list[str] = []
         if not self._bin_root.exists():
-            return
+            return failed
         now = datetime.now(timezone.utc)
-        # Walk all subdirectories
-        for f in self._bin_root.rglob("*"):
-            if not f.is_file():
-                continue
-            # Clean up old .meta.json files from previous format
-            if f.name.endswith(".meta.json"):
-                f.unlink()
-                log.info("Cleaned up old metadata: %s", f.name)
+        for f in own_files(self._bin_root):
+            deleted_at = _binned_at(f.relative_to(self._bin_root))
+            if deleted_at is None or (now - deleted_at).days < self._config.retention_days:
                 continue
             try:
-                ts_str = f.name[:_TS_LEN]
-                deleted_at = datetime.strptime(ts_str, _TS_FORMAT).replace(tzinfo=timezone.utc)
-                age_days = (now - deleted_at).days
-                if age_days >= self._config.retention_days:
-                    f.unlink()
-                    log.info("Purged expired file: %s", f.name)
-            except (ValueError, IndexError):
-                continue
+                delete_file(f)
+                log.info("Purged expired file: %s", f.name)
+            except OSError as exc:
+                log.error("Could not delete %s from the recycle bin: %s", f, exc)
+                failed.append(f"Not deleted from the recycle bin: {f.relative_to(self._bin_root)} ({exc.strerror})")
 
         # Clean up empty subdirectories
-        for d in sorted(self._bin_root.rglob("*"), reverse=True):
-            if d.is_dir():
-                try:
-                    d.rmdir()  # only succeeds if empty
-                except OSError:
-                    pass
+        for path in self._bin_root.iterdir():
+            if path.is_dir() and not path.is_junction():
+                remove_empty_folders(path)
+        return failed

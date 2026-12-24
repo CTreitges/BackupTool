@@ -12,6 +12,11 @@ This project is in its initial state — only a PyCharm-generated `main.py` stub
 - Run the project: `python main.py`
 - Install dependencies: `pip install -r requirements.txt` (once created)
 
+## Tests
+
+- `pip install pytest`, then `python -m pytest -q` (Windows only)
+- Tests redirect `PROGRAMDATA` to a temp folder (`tests/conftest.py`) and never touch an installed BackupTool
+
 ## Conventions
 
 - Use the `.venv` virtual environment for all Python execution

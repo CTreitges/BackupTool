@@ -45,7 +45,8 @@ Automatisches Backup-Tool fuer Windows, das Ordner im Hintergrund synchronisiert
 |---|---|
 | Gruen | Synchronisation laeuft |
 | Grau | Synchronisation gestoppt |
-| Rot | Fehler aufgetreten -- Details in den Settings unter "Status" |
+| Gelb | Bitte nachsehen, zum Beispiel ist ein Quellordner leer -- es wird nichts verschoben oder geloescht |
+| Rot | Fehler aufgetreten, zum Beispiel fehlt ein Laufwerk oder eine Datei liess sich nicht kopieren -- Details in den Settings unter "Status" und im Log |
 
 ---
 
@@ -89,19 +90,40 @@ BackupTool synchronisiert Dateien **in eine Richtung**: von der Quelle zum Ziel.
 
 1. **Echtzeit-Ueberwachung** -- Aenderungen im Quellordner werden sofort erkannt und kopiert
 2. **Regelmaessiger Vollabgleich** -- Zusaetzlich wird alle 30 Minuten (einstellbar) ein kompletter Vergleich durchgefuehrt
-3. **Papierkorb statt Loeschen** -- Wird eine Datei in der Quelle geloescht, wird sie im Ziel nicht sofort entfernt, sondern in einen `__RecycleBin__`-Ordner verschoben
+3. **Papierkorb statt Loeschen** -- Wird eine Datei in der Quelle geloescht oder geaendert, kommt ihre bisherige Fassung im Ziel in einen `__RecycleBin__`-Ordner
 4. **Automatische Bereinigung** -- Nach Ablauf der Aufbewahrungsfrist (Standard: 30 Tage) werden Papierkorb-Dateien endgueltig geloescht
+
+### Was passiert, wenn etwas nicht stimmt?
+
+- **Quelle fehlt** (Laufwerk nicht angeschlossen): rotes Icon. Die Sicherung bleibt, wie sie ist.
+- **Quelle ist leer** (zum Beispiel OneDrive abgemeldet): gelbes Icon. Die Sicherung bleibt, wie sie ist, auch der Papierkorb wird nicht aufgeraeumt. Hast du die Quelle wirklich geleert, entferne das Ordnerpaar.
+- **Eine Datei laesst sich nicht kopieren**: rotes Icon mit dem Dateinamen. Alle anderen Dateien werden gesichert.
+
+### Welche Ordnerpaare gehen nicht?
+
+Die Sicherung liegt immer unter `Zielordner\Name des Quellordners`. Darum lehnt BackupTool ab:
+
+- zwei Quellordner mit gleichem Namen und demselben Zielordner -- nimm fuer einen ein anderes Ziel
+- ein ganzes Laufwerk als Quelle -- waehle einen Ordner. Ein schon eingerichtetes Laufwerk wird weiter kopiert, geloeschte Dateien bleiben dann aber in der Sicherung
+- eine Sicherung, die in ihrer eigenen Quelle liegt, auch ueber den Umweg eines anderen Paars
+
+Erlaubt ist die Sicherung einer Sicherung: ein zweites Paar darf den Sicherungsordner des ersten als Quelle haben.
+
+Gibt es so ein Paar schon in den Einstellungen, wird das Icon rot und es wird nichts angefasst, bis du es aenderst.
 
 ### Was wird automatisch ignoriert?
 
 Temporaere und Systemdateien werden uebersprungen:
 `~$*`, `*.tmp`, `*.part`, `desktop.ini`, `thumbs.db`
 
+Der eigene Ordner `C:\ProgramData\BackupTool` wird nie gesichert, auch wenn er in einer Quelle liegt.
+
 ---
 
 ## Papierkorb (Recycle Bin)
 
 Geloeschte und ueberschriebene Dateien landen nicht sofort im Nichts, sondern im Ordner `__RecycleBin__` innerhalb des jeweiligen Zielordners.
+Von einer Datei, die sich oft aendert, liegt dort jede alte Fassung. Bei grossen Dateien braucht das Platz: Eine kuerzere Aufbewahrung in den Settings hilft.
 
 - Dateien werden mit Zeitstempel gespeichert: `2026-03-13_143022__dokument.docx`
 - Die Ordnerstruktur wird beibehalten
@@ -127,6 +149,9 @@ So kannst du versehentlich geloeschte Dateien einfach wiederherstellen, indem du
 
 **Muss ich die App als Administrator starten?**
 Nein. Fuer den normalen Betrieb ueber das Tray-Icon sind keine Admin-Rechte noetig.
+
+**Dienst und Tray-App laufen beide -- wird doppelt gesichert?**
+Nein. Es arbeitet immer nur einer. Laeuft die Tray-App, sichert sie; ist sie beendet, uebernimmt der Dienst.
 
 **Kann ich mehrere Ordnerpaare gleichzeitig synchronisieren?**
 Ja, beliebig viele. Jedes Paar wird unabhaengig synchronisiert.
