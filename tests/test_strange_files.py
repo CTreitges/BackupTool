@@ -89,6 +89,24 @@ def test_a_circle_behind_a_junction_ends(backup, tmp_path):
     assert [str(p.relative_to(backup.dest)) for p in backup.dest.rglob("*.txt")] == [os.path.join("link", "a.txt")]
 
 
+@pytest.mark.parametrize("outside", [False, True])
+def test_two_folders_that_lead_to_each_other(backup, tmp_path, outside):
+    """Two junctions in each: every way round would double the number of copies."""
+    home = tmp_path / "outside" if outside else backup.source
+    for name, other in (("A", "B"), ("B", "A")):
+        (home / name).mkdir(parents=True)
+        (home / name / f"{name}.txt").write_text(name)
+    for name, other in (("A", "B"), ("B", "A")):
+        for number in (1, 2):
+            _junction(home / name / f"to{other}{number}", home / other)
+    if outside:
+        _junction(backup.source / "link", home)
+    backup.scan()
+    saved = [str(p.relative_to(backup.dest)).replace("\\", "/").removeprefix("link/") for p in backup.dest.rglob("*.txt")]
+    assert sorted(saved) == ["A/A.txt", "A/toB1/B.txt", "A/toB2/B.txt", "B/B.txt", "B/toA1/A.txt", "B/toA2/A.txt"]
+    assert backup.errors == []
+
+
 @pytest.mark.parametrize("place", ["folder", "folder/inner"])
 def test_what_a_junction_in_the_backup_leads_to_is_left_alone(backup, tmp_path, place):
     """Neither the deleted folder nor the recycle bin may reach through it."""

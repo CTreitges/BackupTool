@@ -13,11 +13,32 @@ def test_the_status_is_written_although_somebody_reads(runtime_dir):
     assert read_status() == {"errors": ["disk full"]}
 
 
+def test_a_file_that_seems_to_be_gone_for_a_moment(runtime_dir, monkeypatch):
+    """os.stat is refused while the old file waits to be deleted."""
+    write_status({"state": "running"})
+    monkeypatch.setattr("pathlib.Path.exists", lambda path, **kwargs: False)
+    assert read_status() == {"state": "running"}
+
+
+def test_no_status_yet(runtime_dir):
+    assert read_status() == {}
+
+
 def test_the_reader_never_sees_an_empty_status(runtime_dir):
+    """Far more often than in use (every few seconds), but with a pause: without one nobody else gets a turn."""
     write_status({"state": "running"})
     end = time.monotonic() + 1
-    writer = threading.Thread(target=lambda: [write_status({"state": "running"}) for _ in iter(lambda: time.monotonic() < end, False)])
+
+    def write():
+        while time.monotonic() < end:
+            write_status({"state": "running"})
+            time.sleep(0.005)
+
+    writer = threading.Thread(target=write)
     writer.start()
-    seen = [read_status() for _ in iter(lambda: time.monotonic() < end, False)]
+    seen = []
+    while time.monotonic() < end:
+        seen.append(read_status())
+        time.sleep(0.005)
     writer.join()
-    assert seen and all(s == {"state": "running"} for s in seen)
+    assert len(seen) > 5 and all(s == {"state": "running"} for s in seen)

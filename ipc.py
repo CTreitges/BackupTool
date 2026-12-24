@@ -28,8 +28,7 @@ def _patiently(action: Callable[[], Any], tries: int = 10) -> Any:
 
 
 def read_status() -> dict[str, Any]:
-    if not STATUS_PATH.exists():
-        return {}
+    # No exists() first: while the file is being replaced, Windows says for a moment that it is not there.
     try:
         return json.loads(_patiently(lambda: STATUS_PATH.read_text(encoding="utf-8")))
     except Exception:

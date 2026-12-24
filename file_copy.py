@@ -67,15 +67,20 @@ def _walk(root: Path, skip: Path | None, follow: bool = True) -> Iterator[tuple[
     lead back up. Windows itself puts some into the user folders that nobody may read ("My
     Music" in the documents). follow=False: a junction or link counts as a file.
     """
-    todo = [("", False)]
+    # came_from: the real folders whose junctions led here. A junction to one of them, or to
+    # a folder above it, would go round in circles.
+    todo: list[tuple[str, bool, tuple[str, ...]]] = [("", False, ())]
     while todo:
-        rel_dir, is_junction = todo.pop()
+        rel_dir, is_junction, came_from = todo.pop()
         folder = root / rel_dir
         if skip is not None and os.path.normcase(folder) == os.path.normcase(skip):
             continue
         try:
-            if is_junction and is_inside(os.path.realpath(folder.parent), os.path.realpath(folder)):
-                continue
+            if is_junction:
+                came_from = (*came_from, os.path.realpath(folder.parent))
+                target = os.path.realpath(folder)
+                if any(is_inside(path, target) for path in came_from):
+                    continue
             with os.scandir(folder) as entries:
                 for entry in entries:
                     rel = os.path.join(rel_dir, entry.name)
@@ -84,7 +89,7 @@ def _walk(root: Path, skip: Path | None, follow: bool = True) -> Iterator[tuple[
                     if not follow and (entry.is_junction() or entry.is_symlink()):
                         yield "files", rel
                     elif entry.is_dir(follow_symlinks=False):
-                        todo.append((rel, entry.is_junction()))
+                        todo.append((rel, entry.is_junction(), came_from))
                     elif entry.is_file():
                         yield "files", rel
         except OSError:
