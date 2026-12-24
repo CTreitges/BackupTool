@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import copy
 import logging
 import queue
 import shutil
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from config import Config, FolderPair, PROGRAMDATA_DIR
@@ -16,6 +18,9 @@ log = logging.getLogger(__name__)
 
 
 class SyncEngine:
+    START_DELAY = 5  # seconds from the start to the first full scan
+    POLL_INTERVAL = 30  # seconds between two looks at what is due
+
     def __init__(self, config: Config) -> None:
         self._config = config
         self._lock = threading.Lock()
@@ -29,6 +34,8 @@ class SyncEngine:
             "errors": [],
             "pair_status": {},
         }
+        # What went wrong, by the job that reported it: each job replaces only its own entries.
+        self._errors: dict[str, list[str]] = {"scan": [], "event": [], "purge": [], "scheduler": []}
         self._status_lock = threading.Lock()
 
     # ------------------------------------------------------------------
@@ -69,26 +76,24 @@ class SyncEngine:
             self._status["state"] = state
         self._flush_status()
 
-    def _add_error(self, msg: str) -> None:
+    def _add_error(self, job: str, msg: str) -> None:
         with self._status_lock:
-            errors = self._status.setdefault("errors", [])
-            errors.append(msg)
-            # Keep only the last 50 errors
-            if len(errors) > 50:
-                self._status["errors"] = errors[-50:]
+            self._errors[job] = [*self._errors[job], msg][-50:]
         self._flush_status()
 
-    def _clear_errors(self) -> None:
+    def _set_errors(self, job: str, messages: list[str]) -> None:
         with self._status_lock:
-            self._status["errors"] = []
+            self._errors[job] = messages
+        self._flush_status()
 
     def _flush_status(self) -> None:
+        # Written under the lock: two threads would get in each other's way with the temp file.
         with self._status_lock:
-            data = dict(self._status)
-        try:
-            write_status(data)
-        except Exception:
-            log.exception("Failed to write status.json")
+            self._status["errors"] = [msg for messages in self._errors.values() for msg in messages]
+            try:
+                write_status(copy.deepcopy(self._status))
+            except Exception:
+                log.exception("Failed to write status.json")
 
     def _recycle_bin(self, pair: FolderPair) -> RecycleBin:
         with self._lock:
@@ -130,7 +135,7 @@ class SyncEngine:
                     self._handle_delete(event)
             except Exception as exc:
                 log.exception("Error handling event %s", event)
-                self._add_error(f"Event {event.type} failed: {exc}")
+                self._add_error("event", f"Event {event.type} failed: {exc}")
 
     def _handle_upsert(self, event: SyncEvent) -> None:
         src = Path(event.source_path)
@@ -197,7 +202,12 @@ class SyncEngine:
             recycle_subdir = self._config.recycle_bin_subdir
 
         log.info("Starting full scan")
-        self._clear_errors()
+        with self._status_lock:
+            # The scan looks at every file again, so it also answers for what failed before it.
+            # The old messages stay visible until it is done.
+            self._errors["scan"] += self._errors["event"]
+            self._errors["event"] = []
+        errors: list[str] = []
         for pair in pairs:
             if not pair.enabled:
                 continue
@@ -205,12 +215,12 @@ class SyncEngine:
                 self._scan_pair(pair, recycle_subdir)
             except Exception as exc:
                 log.exception("Full scan failed for pair %s", pair.id)
-                self._add_error(f"Full scan failed for pair {pair.id}: {exc}")
+                errors.append(f"Full scan failed for {pair.source}: {exc}")
 
         import datetime
         with self._status_lock:
             self._status["last_full_scan"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._flush_status()
+        self._set_errors("scan", errors)
         log.info("Full scan complete")
 
     def _update_pair_status(self, pair_id: str, **kwargs) -> None:
@@ -295,14 +305,11 @@ class SyncEngine:
     # ------------------------------------------------------------------
 
     def _scheduler(self) -> None:
-        last_scan = 0.0
-        last_purge = 0.0
+        last_scan: float | None = None
+        last_purge: float | None = None
 
         # Run initial full scan shortly after start
-        time.sleep(5)
-        if not self._stop_event.is_set():
-            self._full_scan()
-            last_scan = time.monotonic()
+        self._stop_event.wait(timeout=self.START_DELAY)
 
         while not self._stop_event.is_set():
             now = time.monotonic()
@@ -310,15 +317,24 @@ class SyncEngine:
             with self._lock:
                 scan_interval = self._config.scan_interval_minutes * 60
 
-            if now - last_scan >= scan_interval:
-                self._full_scan()
+            if last_scan is None or now - last_scan >= scan_interval:
+                self._run_job("Full scan", self._full_scan)
                 last_scan = now
 
-            if now - last_purge >= 3600:
-                self._purge()
+            if last_purge is None or now - last_purge >= 3600:
+                self._run_job("Recycle bin purge", self._purge)
                 last_purge = now
 
-            self._stop_event.wait(timeout=30)
+            self._stop_event.wait(timeout=self.POLL_INTERVAL)
+
+    def _run_job(self, name: str, job: Callable[[], None]) -> None:
+        """Run a scheduled job. Whatever goes wrong is reported and must not end the scheduler."""
+        try:
+            job()
+            self._set_errors("scheduler", [msg for msg in self._errors["scheduler"] if not msg.startswith(name)])
+        except Exception as exc:
+            log.exception("%s failed", name)
+            self._set_errors("scheduler", [f"{name} failed: {exc}"])
 
     def _purge(self) -> None:
         with self._lock:
@@ -327,6 +343,7 @@ class SyncEngine:
             cfg = self._config
 
         log.info("Running recycle bin purge")
+        errors: list[str] = []
         seen_bins: set[str] = set()
         for pair in pairs:
             bin_root = Path(pair.destination) / Path(pair.source).name / recycle_subdir
@@ -334,10 +351,9 @@ class SyncEngine:
             if key in seen_bins:
                 continue
             seen_bins.add(key)
-            rb = RecycleBin(cfg, bin_root)
-            rb.purge_expired()
+            errors += RecycleBin(cfg, bin_root).purge_expired()
 
         import datetime
         with self._status_lock:
             self._status["last_purge"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._flush_status()
+        self._set_errors("purge", errors)

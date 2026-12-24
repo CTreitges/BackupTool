@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,6 +17,15 @@ log = logging.getLogger(__name__)
 _SEPARATOR = "__"
 _TS_FORMAT = "%Y-%m-%d_%H%M%S"
 _TS_LEN = 17  # len("2026-03-13_143022")
+
+
+def delete_file(path: Path) -> None:
+    """Delete a file even if it is read-only (copies inherit that from their source)."""
+    try:
+        path.unlink()
+    except PermissionError:
+        path.chmod(stat.S_IWRITE)
+        path.unlink()
 
 
 class RecycleBin:
@@ -56,28 +66,31 @@ class RecycleBin:
 
         log.info("Moved %s -> recycle bin as %s", source_file, dest.relative_to(self._bin_root))
 
-    def purge_expired(self) -> None:
+    def purge_expired(self) -> list[str]:
+        """Delete expired files. Returns the ones that could not be deleted; they never stop the rest."""
+        failed: list[str] = []
         if not self._bin_root.exists():
-            return
+            return failed
         now = datetime.now(timezone.utc)
         # Walk all subdirectories
         for f in self._bin_root.rglob("*"):
             if not f.is_file():
                 continue
-            # Clean up old .meta.json files from previous format
-            if f.name.endswith(".meta.json"):
-                f.unlink()
-                log.info("Cleaned up old metadata: %s", f.name)
-                continue
+            # .meta.json files are leftovers of a previous format
+            if not f.name.endswith(".meta.json"):
+                try:
+                    ts_str = f.name[:_TS_LEN]
+                    deleted_at = datetime.strptime(ts_str, _TS_FORMAT).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+                if (now - deleted_at).days < self._config.retention_days:
+                    continue
             try:
-                ts_str = f.name[:_TS_LEN]
-                deleted_at = datetime.strptime(ts_str, _TS_FORMAT).replace(tzinfo=timezone.utc)
-                age_days = (now - deleted_at).days
-                if age_days >= self._config.retention_days:
-                    f.unlink()
-                    log.info("Purged expired file: %s", f.name)
-            except (ValueError, IndexError):
-                continue
+                delete_file(f)
+                log.info("Purged expired file: %s", f.name)
+            except OSError as exc:
+                log.error("Could not delete %s from the recycle bin: %s", f, exc)
+                failed.append(f"Not deleted from the recycle bin: {f.relative_to(self._bin_root)} ({exc.strerror})")
 
         # Clean up empty subdirectories
         for d in sorted(self._bin_root.rglob("*"), reverse=True):
@@ -86,3 +99,4 @@ class RecycleBin:
                     d.rmdir()  # only succeeds if empty
                 except OSError:
                     pass
+        return failed
