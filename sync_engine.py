@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import queue
-import shutil
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 
-from config import Config, FolderPair, PROGRAMDATA_DIR
+from config import Config, FolderPair
+from file_copy import is_current, long_path, replace_file
 from ipc import write_status
 from recycle_bin import RecycleBin
 from watcher import FolderWatcher, SyncEvent
@@ -24,6 +25,8 @@ class SyncEngine:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._lock = threading.Lock()
+        # Full scan and watcher may reach the same file at the same time.
+        self._file_lock = threading.Lock()
         self._event_queue: queue.Queue[SyncEvent] = queue.Queue()
         self._watcher = FolderWatcher(self._event_queue)
         self._stop_event = threading.Event()
@@ -103,7 +106,7 @@ class SyncEngine:
 
     def _dest_root(self, pair: FolderPair) -> Path:
         """Destination including source folder name as subfolder."""
-        return Path(pair.destination) / Path(pair.source).name
+        return long_path(Path(pair.destination) / Path(pair.source).name)
 
     def _dest_path(self, source_path: str, pair: FolderPair) -> Path:
         try:
@@ -113,6 +116,18 @@ class SyncEngine:
             rel = Path(Path(source_path).name)
             log.warning("Path %s is not relative to %s, using filename only", source_path, pair.source)
         return self._dest_root(pair) / rel
+
+    def _move_to_bin(self, dest: Path, pair: FolderPair) -> Path:
+        """Move a backup file to the recycle bin, into the same subfolder."""
+        rel_dir = str(dest.relative_to(self._dest_root(pair)).parent)
+        return self._recycle_bin(pair).move_to_bin(dest, str(dest), pair.id, rel_dir="" if rel_dir == "." else rel_dir)
+
+    def _sync_file(self, src: Path, dest: Path, pair: FolderPair) -> None:
+        """Bring one backup file up to date. Its old version goes to the recycle bin."""
+        if dest.exists() and is_current(src, dest):
+            return
+        replace_file(src, dest, set_aside=lambda: self._move_to_bin(dest, pair))
+        log.debug("Copied %s → %s", src, dest)
 
     # ------------------------------------------------------------------
     # Worker
@@ -138,42 +153,30 @@ class SyncEngine:
                 self._add_error("event", f"Event {event.type} failed: {exc}")
 
     def _handle_upsert(self, event: SyncEvent) -> None:
-        src = Path(event.source_path)
-        if not src.exists() or not src.is_file():
+        src = long_path(event.source_path)
+        if not src.is_file():
             return
-        dest = self._dest_path(event.source_path, event.pair)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            src_stat = src.stat()
-            dst_stat = dest.stat()
-            if (
-                abs(src_stat.st_mtime - dst_stat.st_mtime) < 1
-                and src_stat.st_size == dst_stat.st_size
-            ):
-                return  # Already in sync
-        shutil.copy2(str(src), str(dest))
-        log.debug("Copied %s → %s", src, dest)
+        with self._file_lock:
+            self._sync_file(src, self._dest_path(event.source_path, event.pair), event.pair)
 
     def _handle_move(self, event: SyncEvent) -> None:
-        """Handle rename/move: rename in dest, no recycle bin involved."""
+        """Handle rename/move: rename in dest. A backup that already has the new name goes to the recycle bin."""
         old_dest = self._dest_path(event.old_path, event.pair)
         new_dest = self._dest_path(event.source_path, event.pair)
-        new_dest.parent.mkdir(parents=True, exist_ok=True)
-
-        if old_dest.exists():
-            # Rename the old dest file to the new name
-            try:
-                shutil.move(str(old_dest), str(new_dest))
-                log.debug("Renamed %s → %s", old_dest, new_dest)
-                return
-            except Exception:
-                log.warning("Failed to rename %s, will copy instead", old_dest)
-
-        # Fallback: just copy the new file
-        src = Path(event.source_path)
-        if src.exists() and src.is_file():
-            shutil.copy2(str(src), str(new_dest))
-            log.debug("Copied (move fallback) %s → %s", src, new_dest)
+        with self._file_lock:
+            if old_dest.is_file():
+                same_file = os.path.normcase(old_dest) == os.path.normcase(new_dest)  # only upper/lower case changed
+                if new_dest.exists() and not same_file:
+                    self._move_to_bin(new_dest, event.pair)
+                new_dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.rename(old_dest, new_dest)
+                    log.debug("Renamed %s → %s", old_dest, new_dest)
+                except OSError:
+                    log.warning("Failed to rename %s, will copy instead", old_dest)
+            src = long_path(event.source_path)
+            if src.is_file():
+                self._sync_file(src, new_dest, event.pair)
 
     def _handle_delete(self, event: SyncEvent) -> None:
         # Only move to recycle bin if source is truly gone
@@ -182,15 +185,8 @@ class SyncEngine:
         dest = self._dest_path(event.source_path, event.pair)
         if not dest.exists():
             return
-        # Preserve subfolder structure in recycle bin
-        try:
-            rel_dir = str(Path(event.source_path).relative_to(event.pair.source).parent)
-            if rel_dir == ".":
-                rel_dir = ""
-        except ValueError:
-            rel_dir = ""
-        rb = self._recycle_bin(event.pair)
-        rb.move_to_bin(dest, event.source_path, event.pair.id, rel_dir=rel_dir)
+        with self._file_lock:
+            self._move_to_bin(dest, event.pair)
 
     # ------------------------------------------------------------------
     # Full scan
@@ -232,7 +228,7 @@ class SyncEngine:
         self._flush_status()
 
     def _scan_pair(self, pair: FolderPair, recycle_subdir: str) -> None:
-        src_root = Path(pair.source)
+        src_root = long_path(pair.source)
         dst_root = self._dest_root(pair)
 
         if not src_root.exists():
@@ -266,34 +262,21 @@ class SyncEngine:
 
         # Upsert missing/outdated files
         for rel in src_rel:
-            src_file = src_root / rel
-            dst_file = dst_root / rel
-            if not dst_file.exists():
-                dst_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(src_file), str(dst_file))
-                log.debug("Full-scan copy: %s", rel)
-            else:
-                src_stat = src_file.stat()
-                dst_stat = dst_file.stat()
-                if abs(src_stat.st_mtime - dst_stat.st_mtime) >= 1 or src_stat.st_size != dst_stat.st_size:
-                    shutil.copy2(str(src_file), str(dst_file))
-                    log.debug("Full-scan update: %s", rel)
+            with self._file_lock:
+                self._sync_file(src_root / rel, dst_root / rel, pair)
             done += 1
             if done % 50 == 0 or done == len(src_rel):
                 self._update_pair_status(pair.id, progress=done)
 
         # Move orphans to recycle bin (only if source truly doesn't exist)
-        rb = self._recycle_bin(pair)
         orphans = dst_rel - src_rel
         for rel in orphans:
             src_file = src_root / rel
             dst_file = dst_root / rel
             # Double-check: only move if source really doesn't exist
             if dst_file.exists() and not src_file.exists():
-                rel_dir = str(Path(rel).parent)
-                if rel_dir == ".":
-                    rel_dir = ""
-                rb.move_to_bin(dst_file, str(src_file), pair.id, rel_dir=rel_dir)
+                with self._file_lock:
+                    self._move_to_bin(dst_file, pair)
             done += 1
 
         import datetime
