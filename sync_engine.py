@@ -12,6 +12,7 @@ from pathlib import Path
 from config import Config, FolderPair
 from file_copy import delete_file, has_files, is_current, is_temp_copy, list_files, long_path, replace_file
 from ipc import write_status
+from pair_check import dest_root, pair_conflicts, pair_notes
 from recycle_bin import RecycleBin
 from watcher import FolderWatcher, SyncEvent, should_ignore
 
@@ -35,8 +36,8 @@ class SyncEngine:
     POLL_INTERVAL = 30  # seconds between two looks at what is due
 
     def __init__(self, config: Config) -> None:
-        self._config = config
         self._lock = threading.Lock()
+        self._use_config(config)
         # Full scan and watcher may reach the same file at the same time.
         self._file_lock = threading.Lock()
         self._event_queue: queue.Queue[SyncEvent] = queue.Queue()
@@ -76,9 +77,14 @@ class SyncEngine:
         self._set_state("stopped")
         log.info("SyncEngine stopped")
 
-    def reload_config(self, new_config: Config) -> None:
+    def _use_config(self, config: Config) -> None:
         with self._lock:
-            self._config = new_config
+            self._config = config
+            self._conflicts = pair_conflicts(config)
+            self._notes = pair_notes(config)
+
+    def reload_config(self, new_config: Config) -> None:
+        self._use_config(new_config)
         self._watcher.update_pairs(new_config.folder_pairs)
         log.info("Config reloaded – scheduling immediate full scan")
         threading.Thread(target=self._full_scan, daemon=True, name="reload-scan").start()
@@ -119,7 +125,7 @@ class SyncEngine:
 
     def _dest_root(self, pair: FolderPair) -> Path:
         """Destination including source folder name as subfolder."""
-        return long_path(Path(pair.destination) / Path(pair.source).name)
+        return long_path(dest_root(pair))
 
     def _dest_path(self, source_path: str, pair: FolderPair) -> Path:
         try:
@@ -154,6 +160,8 @@ class SyncEngine:
                 continue
             if event.type == "_stop":
                 break
+            if not self._is_active(event.pair):
+                continue
             try:
                 if event.type == "upsert":
                     self._handle_upsert(event)
@@ -164,6 +172,11 @@ class SyncEngine:
             except Exception as exc:
                 log.exception("Error handling event %s", event)
                 self._add_error("event", f"Event {event.type} failed: {exc}")
+
+    def _is_active(self, pair: FolderPair) -> bool:
+        """False if the pair was changed, removed or switched off since the event, or must not run."""
+        with self._lock:
+            return pair.enabled and pair in self._config.folder_pairs and pair.id not in self._conflicts
 
     def _handle_upsert(self, event: SyncEvent) -> None:
         src = long_path(event.source_path)
@@ -193,7 +206,7 @@ class SyncEngine:
 
     def _handle_delete(self, event: SyncEvent) -> None:
         # Only move to recycle bin if source is truly gone
-        if Path(event.source_path).exists():
+        if Path(event.source_path).exists() or event.pair.id in self._notes:
             return
         dest = self._dest_path(event.source_path, event.pair)
         if not dest.exists():
@@ -255,6 +268,9 @@ class SyncEngine:
 
     def _scan_pair(self, pair: FolderPair, recycle_subdir: str, warnings: list[str]) -> list[str]:
         """Bring one pair up to date. Returns a message for every file that could not be handled."""
+        if pair.id in self._conflicts:
+            raise PairError(self._conflicts[pair.id])
+        note = self._notes.get(pair.id, "")
         src_root = long_path(pair.source)
         dst_root = self._dest_root(pair)
 
@@ -318,7 +334,7 @@ class SyncEngine:
 
         # Move orphans to recycle bin (only if source truly doesn't exist)
         # A folder that cannot be read may still hold the file, then nothing is moved.
-        orphans = set() if unreadable else dst_rel - src_rel
+        orphans = set() if unreadable or note else dst_rel - src_rel
         for rel in sorted(orphans):
             src_file = src_root / rel
             dst_file = dst_root / rel
@@ -333,6 +349,9 @@ class SyncEngine:
                     failed.append(f"Not moved to the recycle bin: {rel} ({_reason(exc)})")
             done += 1
 
+        if note:
+            log.warning("%s: %s", pair.source, note)
+            warnings.append(f"{pair.source}: {note}")
         if failed:
             for msg in failed:
                 log.error("%s: %s", pair.source, msg)
@@ -344,7 +363,8 @@ class SyncEngine:
 
         import datetime
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        self._update_pair_status(pair.id, state="idle", error="", progress=total, last_sync=now)
+        self._update_pair_status(
+            pair.id, state="warning" if note else "idle", error=note, progress=total, last_sync=now)
         return []
 
     @staticmethod
@@ -396,12 +416,16 @@ class SyncEngine:
             pairs = list(self._config.folder_pairs)
             recycle_subdir = self._config.recycle_bin_subdir
             cfg = self._config
+            # Their recycle bin may hold files of another pair.
+            shared = {**self._conflicts, **self._notes}
 
         log.info("Running recycle bin purge")
         errors: list[str] = []
         seen_bins: set[str] = set()
         for pair in pairs:
-            bin_root = Path(pair.destination) / Path(pair.source).name / recycle_subdir
+            if pair.id in shared:
+                continue
+            bin_root = dest_root(pair) / recycle_subdir
             key = str(bin_root)
             if key in seen_bins:
                 continue

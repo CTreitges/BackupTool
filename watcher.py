@@ -90,25 +90,29 @@ class FolderWatcher:
     def __init__(self, event_queue: queue.Queue[SyncEvent]) -> None:
         self._queue = event_queue
         self._observer = Observer()
-        self._watches: dict[str, object] = {}
+        self._watches: dict[str, tuple[object, FolderPair]] = {}
         self._lock = threading.Lock()
         self._observer.start()
 
     def update_pairs(self, pairs: list[FolderPair]) -> None:
-        enabled_sources = {p.source for p in pairs if p.enabled}
+        wanted: dict[str, FolderPair] = {}
+        for pair in pairs:
+            if pair.enabled:
+                wanted.setdefault(pair.source, pair)
 
         with self._lock:
-            # Remove watches for pairs no longer active. A watch also ends by itself when its
+            # Remove watches for pairs no longer active or changed. A watch also ends by itself when its
             # drive goes away; it is dropped here and set up again once the source is back.
             alive = {emitter.watch for emitter in self._observer.emitters if emitter.is_alive()}
-            for src in list(self._watches):
-                if src not in enabled_sources or self._watches[src] not in alive:
-                    self._observer.unschedule(self._watches.pop(src))
+            for src, (watch, pair) in list(self._watches.items()):
+                if wanted.get(src) != pair or watch not in alive:
+                    del self._watches[src]
+                    self._observer.unschedule(watch)
                     log.info("Stopped watching: %s", src)
 
             # Add watches for new pairs
-            for pair in pairs:
-                if not pair.enabled or pair.source in self._watches:
+            for pair in wanted.values():
+                if pair.source in self._watches:
                     continue
                 src_path = Path(pair.source)
                 if not src_path.exists():
@@ -116,7 +120,7 @@ class FolderWatcher:
                     continue
                 handler = SyncEventHandler(pair, self._queue)
                 watch = self._observer.schedule(handler, str(src_path), recursive=True)
-                self._watches[pair.source] = watch
+                self._watches[pair.source] = (watch, pair)
                 log.info("Watching: %s", pair.source)
 
     def stop(self) -> None:

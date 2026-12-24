@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+from dataclasses import replace
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -9,6 +10,7 @@ from tkinter import ttk, filedialog, messagebox
 
 from config import load_config, save_config, validate_config, FolderPair, Config
 from ipc import read_status, restart_service, get_service_state
+from pair_check import pair_conflicts, pair_notes
 from datetime import datetime, timezone
 
 _AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -224,7 +226,13 @@ class SettingsWindow:
         dst = filedialog.askdirectory(title="Select Destination Folder")
         if not dst:
             return
-        self._config.folder_pairs.append(FolderPair(source=src, destination=dst))
+        pair = FolderPair(source=src, destination=dst)
+        config = replace(self._config, folder_pairs=[*self._config.folder_pairs, pair])
+        problem = pair_conflicts(config).get(pair.id) or pair_notes(config).get(pair.id)
+        if problem:
+            messagebox.showerror("This folder pair does not work", problem)
+            return
+        self._config.folder_pairs.append(pair)
         self._refresh_pairs_list()
 
         # Auto-save to trigger immediate first sync via the service's config watcher
@@ -251,10 +259,15 @@ class SettingsWindow:
 
     def _auto_save(self) -> None:
         """Save config immediately so the service picks up changes and syncs."""
-        errors = validate_config(self._config)
+        errors = self._problems()
         if errors:
+            messagebox.showerror("Not saved", "\n\n".join(errors))
             return
         save_config(self._config)
+
+    def _problems(self) -> list[str]:
+        """Why the settings cannot be saved. Two pairs that share a folder give the same reason twice."""
+        return [*validate_config(self._config), *pair_conflicts(self._config).values()]
 
     # ------------------------------------------------------------------
     # Tab: Settings
@@ -329,9 +342,9 @@ class SettingsWindow:
             messagebox.showerror("Validation Error", str(e))
             return
 
-        errors = validate_config(self._config)
+        errors = self._problems()
         if errors:
-            messagebox.showerror("Validation Errors", "\n".join(errors))
+            messagebox.showerror("Validation Errors", "\n\n".join(errors))
             return
 
         save_config(self._config)
