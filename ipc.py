@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +17,21 @@ SERVICE_NAME = "BackupToolSvc"
 # status.json helpers
 # ------------------------------------------------------------------
 
+def _patiently(action: Callable[[], Any]) -> Any:
+    """Windows refuses to replace a file while it is read, and the other way round: try again shortly."""
+    for _ in range(9):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(0.05)
+    return action()
+
+
 def read_status() -> dict[str, Any]:
     if not STATUS_PATH.exists():
         return {}
     try:
-        return json.loads(STATUS_PATH.read_text(encoding="utf-8"))
+        return json.loads(_patiently(lambda: STATUS_PATH.read_text(encoding="utf-8")))
     except Exception:
         return {}
 
@@ -28,7 +40,7 @@ def write_status(data: dict[str, Any]) -> None:
     STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = STATUS_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, STATUS_PATH)
+    _patiently(lambda: os.replace(tmp, STATUS_PATH))
 
 
 # ------------------------------------------------------------------
